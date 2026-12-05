@@ -7,7 +7,6 @@ CD[Ii]_MiSTer/
 
 # Archives et empreintes générées pour les releases
 /dist/*.zip
-/dist/SHA256SUMS.txt
 
 # ROM, sauvegardes et images de disque de la Pocket
 /Assets/

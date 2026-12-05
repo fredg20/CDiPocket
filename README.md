@@ -57,5 +57,7 @@ Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZI
 
 ## Crédits et licences
 
+**Retr0Spect2** a créé ce port avec **Codex**, qui l’a assisté dans le développement, les essais sur Pocket et la préparation des releases.
+
 Le port utilise les sources de [CD-i MiSTer](https://github.com/MiSTer-devel/CDi_MiSTer/tree/56857f5a20f3acc73ee18066319fe7ad418f9905) et le [modèle openFPGA d’Analogue](https://github.com/open-fpga/core-template). Les licences des composants CD-i figurent dans [le cœur Mono I](src/fpga/cdi/LICENSE) et [les sources MPEG](src/rtl/LICENSE). Le contrôleur PSRAM d’Adam Gastineau conserve sa [notice MIT](src/fpga/core/psram.sv).
 

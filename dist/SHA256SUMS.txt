@@ -1,0 +1,2 @@
+937e96f9050da8b6e89264e6370bd362e58c9f4e7815297bda52cad0c4adeefc  CDiPocket-0.5.1.zip
+b809abbef70196422216d9e531ac7cad87df2e6c6f158d6e76b817ccbd05a71a  CDiPocket-0.5.1-sources.zip

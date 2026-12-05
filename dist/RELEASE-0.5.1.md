@@ -28,4 +28,4 @@ Les essais matériels couvrent le passage de *Space Ace* qui coupait, les régla
 - `CDiPocket-0.5.1-sources.zip` contient le projet Quartus, les sources des firmwares MPEG, les licences et les instructions de compilation.
 - `SHA256SUMS.txt` contient les empreintes des deux archives. Sous PowerShell, utiliser `Get-FileHash -Algorithm SHA256` sur le fichier téléchargé et comparer le résultat.
 
-Le port reprend le travail de [CD-i MiSTer](https://github.com/MiSTer-devel/CDi_MiSTer/tree/56857f5a20f3acc73ee18066319fe7ad418f9905) et le [modèle openFPGA d’Analogue](https://github.com/open-fpga/core-template).
+**Retr0Spect2** a créé ce port avec **Codex**, qui l’a assisté dans le développement, les essais sur Pocket et la préparation des releases. Le port s’appuie sur [CD-i MiSTer](https://github.com/MiSTer-devel/CDi_MiSTer/tree/56857f5a20f3acc73ee18066319fe7ad418f9905) et le [modèle openFPGA d’Analogue](https://github.com/open-fpga/core-template).
