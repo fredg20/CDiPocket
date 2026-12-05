@@ -1,0 +1,176 @@
+--- a/fpga/ap_core.qsf
++++ b/fpga/ap_core.qsf
+@@ -295,7 +295,7 @@
+ set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON
+ set_global_assignment -name SYNTH_PROTECT_SDC_CONSTRAINT ON
+ set_global_assignment -name PRE_MAPPING_RESYNTHESIS ON
+-set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
++set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+ set_global_assignment -name MUX_RESTRUCTURE OFF
+ 
+ # Fitter Assignments
+@@ -776,6 +776,7 @@
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/frameplayer.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/macroblock_worker.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/cdi_dvc_idct.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/cdi_dvc_motion.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_input_stream_fifo_64k.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_timestamp_fifo.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_video.sv
+--- a/rtl/mpeg/VexiiRiscv.v
++++ b/rtl/mpeg/VexiiRiscv.v
+@@ -6,7 +6,7 @@
+ 
+ `timescale 1ns/1ps
+ 
+-module VexiiRiscv (
++module VexiiRiscv #(parameter ENABLE_DIVIDE = 1) (
+   input  wire [63:0]   PrivilegedPlugin_logic_rdtime,
+   input  wire          PrivilegedPlugin_logic_harts_0_int_m_timer ,
+   input  wire          PrivilegedPlugin_logic_harts_0_int_m_software ,
+@@ -2543,6 +2543,7 @@
+     end
+   end
+ 
++  generate if (ENABLE_DIVIDE) begin : g_divide
+   DivRadix early0_DivPlugin_logic_processing_div (
+     .io_flush                  (execute_ctrl2_down_isReady                                       ), //i
+     .io_cmd_valid              (early0_DivPlugin_logic_processing_div_io_cmd_valid               ), //i
+@@ -2558,6 +2559,12 @@
+     .clk                       (clk                                                              ), //i
+     .reset                     (reset                                                            )  //i
+   );
++  end else begin : g_no_divide
++    assign early0_DivPlugin_logic_processing_div_io_cmd_ready = 1'b0;
++    assign early0_DivPlugin_logic_processing_div_io_rsp_valid = 1'b0;
++    assign early0_DivPlugin_logic_processing_div_io_rsp_payload_result = 32'd0;
++    assign early0_DivPlugin_logic_processing_div_io_rsp_payload_remain = 32'd0;
++  end endgenerate
+   StreamArbiter streamArbiter_1 (
+     .io_inputs_0_valid                      (LearnPlugin_logic_buffered_0_valid                      ), //i
+     .io_inputs_0_ready                      (streamArbiter_1_io_inputs_0_ready                       ), //o
+--- a/rtl/mpeg/fmv/macroblock_worker.sv
++++ b/rtl/mpeg/fmv/macroblock_worker.sv
+@@ -13,7 +13,8 @@
+     output wire [7:0] trace_worker_state,
+     output wire trace_worker_read, trace_worker_write,
+ 
+-    ddr_if.to_host ddrif
++    ddr_if.to_host ddrif,
++    ddr_if.to_host motion_ddr
+ );
+     parameter bit [3:0] unit_index = 0;
+ 
+@@ -27,6 +28,19 @@
+     wire idct_busy, idct_write;
+     wire [10:0] idct_address;
+     wire [31:0] idct_data;
++    wire motion_busy;
++    wire motion_launch = dmem_cmd_valid_2 && dmem_cmd_payload_write_2 &&
++                         dmem_cmd_payload_address_2 == 32'h10001158;
++    wire motion_command = !reset_dsp_enabled_clk_mpeg && dmem_cmd_valid_2 &&
++                          dmem_cmd_ready_2 && dmem_cmd_payload_write_2;
++
++    cdi_dvc_motion motion (
++        .clk(clk_mpeg), .reset(reset_dsp_enabled_clk_mpeg),
++        .load_source(motion_command && dmem_cmd_payload_address_2 == 32'h10001150),
++        .load_destination(motion_command && dmem_cmd_payload_address_2 == 32'h10001154),
++        .start(motion_command && motion_launch), .command_data(dmem_cmd_payload_data_2),
++        .busy(motion_busy), .memory(motion_ddr)
++    );
+ 
+     cdi_dvc_idct idct (
+         .clk(clk_mpeg), .reset(reset_dsp_enabled_clk_mpeg),
+@@ -93,7 +107,7 @@
+     bit  [31:0] dmem_rsp_payload_data_2;
+ 
+     /*verilator tracing_off*/
+-    VexiiRiscv vexii2 (
++    VexiiRiscv #(.ENABLE_DIVIDE(0)) vexii2 (
+         .PrivilegedPlugin_logic_rdtime(0),
+         .PrivilegedPlugin_logic_harts_0_int_m_timer(0),
+         .PrivilegedPlugin_logic_harts_0_int_m_software(0),
+@@ -131,8 +145,9 @@
+     wire [63:0] cache_2_out;
+     bit [1:0] data_burst_cnt_2;
+     assign trace_worker_state = soft_state2[7:0];
+-    assign trace_worker_read = ddrif.acquire && (ddrif.read || data_burst_cnt_2 != 3);
+-    assign trace_worker_write = ddrif.acquire && ddrif.write;
++    assign trace_worker_read = (ddrif.acquire && (ddrif.read || data_burst_cnt_2 != 3)) ||
++                               (motion_ddr.acquire && !motion_ddr.write);
++    assign trace_worker_write = (ddrif.acquire && ddrif.write) || motion_ddr.write;
+     bit [23-3:0] cache_adr_2[8] = '{default: 8000};
+     bit [7:0] cache_entry_valid_2;
+     bit [2:0] cache_write_adr_2 = 0;
+@@ -150,7 +165,8 @@
+         imem_rsp_payload_word_2 = memory_out_i2;
+ 
+         // Keep the worker stalled on its wait read while IDCT owns the RAM.
+-        dmem_cmd_ready_2 = !idct_busy;
++        dmem_cmd_ready_2 = !idct_busy && !motion_busy &&
++                           !(motion_launch && ddrif.acquire);
+         dmem_rsp_payload_data_2 = memory_out_d2;
+ 
+         // Stall on DDR write until resolved
+--- a/rtl/mpeg/fmv/mpeg_video.sv
++++ b/rtl/mpeg/fmv/mpeg_video.sv
+@@ -631,16 +631,10 @@
+         .shared12_out_1(shared_out_1),
+         .trace_worker_state, .trace_worker_read, .trace_worker_write,
+ 
+-        .ddrif(worker_2_ddr)
+-    );
+-
+-    assign worker_3_ddr.addr = '0;
+-    assign worker_3_ddr.wdata = '0;
+-    assign worker_3_ddr.read = '0;
+-    assign worker_3_ddr.write = '0;
+-    assign worker_3_ddr.burstcnt = '0;
+-    assign worker_3_ddr.byteenable = '0;
+-    assign worker_3_ddr.acquire = '0;
++        .ddrif(worker_2_ddr),
++        .motion_ddr(worker_3_ddr)
++    );
++
+     assign worker_4_ddr.addr = '0;
+     assign worker_4_ddr.wdata = '0;
+     assign worker_4_ddr.read = '0;
+--- a/sw/mpeg_video/main2.c
++++ b/sw/mpeg_video/main2.c
+@@ -32,6 +32,7 @@
+ #define PL_MPEG_IMPLEMENTATION
+ #define PLM_NO_STDIO
+ #define PLM_HARDWARE_IDCT
++#define PLM_HARDWARE_MOTION
+ #include "pl_mpeg.h"
+ 
+ void stop_verilator() { *((volatile uint8_t *)OUTPORT_END) = 4; }
+--- a/sw/mpeg_video/pl_mpeg.h
++++ b/sw/mpeg_video/pl_mpeg.h
+@@ -2030,6 +2030,18 @@
+ 
+ void macroblock_worker(uint8_t *s, uint8_t *d, int odd_h, int odd_v, int interpolate, int dw, int di, int si,
+                        int block_size) {
++#ifdef PLM_HARDWARE_MOTION
++    // The decoder supplies an aligned destination, a stride divisible by 8,
++    // and an 8x8 chroma or 16x16 luma block.
++    volatile uint32_t *const motion = (volatile uint32_t *)0x10001150;
++    __asm volatile("" : : : "memory");
++    motion[0] = (uintptr_t)(s + si);
++    motion[1] = (uintptr_t)(d + di);
++    motion[2] = (uint32_t)dw | ((uint32_t)odd_h << 16) | ((uint32_t)odd_v << 17) |
++                ((uint32_t)interpolate << 18) | ((uint32_t)(block_size == 16) << 19);
++    (void)motion[2];
++    __asm volatile("" : : : "memory");
++#else
+ #define PLM_MB_CASE(INTERPOLATE, ODD_H, ODD_V, OP)                                                           \
+     case ((INTERPOLATE << 2) | (ODD_H << 1) | (ODD_V)):                                                      \
+         PLM_BLOCK_SET(d, di, dw, si, dw, block_size, OP);                                                    \
+@@ -2048,6 +2060,7 @@
+     }
+ 
+ #undef PLM_MB_CASE
++#endif
+ }
+ 
+ void plm_video_process_macroblock(plm_video_t *self, uint8_t *s, uint8_t *d, int motion_h, int motion_v,

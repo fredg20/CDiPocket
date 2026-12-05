@@ -1,0 +1,322 @@
+--- a/fpga/ap_core.qsf
++++ b/fpga/ap_core.qsf
+@@ -42,7 +42,7 @@
+ # ========================
+ set_global_assignment -name ORIGINAL_QUARTUS_VERSION 18.1.1
+ set_global_assignment -name PROJECT_CREATION_TIME_DATE "21:31:36  JANUARY 22, 2020"
+-set_global_assignment -name LAST_QUARTUS_VERSION "18.1.1 Lite Edition"
++set_global_assignment -name LAST_QUARTUS_VERSION "25.1std.0 Lite Edition"
+ set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+ set_global_assignment -name PRE_FLOW_SCRIPT_FILE "quartus_sh:apf/build_id_gen.tcl"
+ set_global_assignment -name SMART_RECOMPILE ON
+@@ -308,7 +308,8 @@
+ set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
+ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
+ set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
+-set_global_assignment -name FITTER_EFFORT "FAST FIT"
++set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
++set_global_assignment -name OPTIMIZE_HOLD_TIMING "ALL PATHS"
+ set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON
+ 
+ # Assembler Assignments
+@@ -748,10 +749,39 @@
+ set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_sdram_test.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_sdram_test_screen.sv
+ set_global_assignment -name QIP_FILE cdi/cdi.qip
+-set_global_assignment -name VERILOG_MACRO "CDI_POCKET_MONO=1"
+ set_global_assignment -name SDC_FILE core/core_constraints.sdc
+ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_1wire
+ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_spiclk
+ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_spimiso
+ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_spimosi
+ set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
++
++set_global_assignment -name SEARCH_PATH ../rtl
++set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_dvc_psram.sv
++set_global_assignment -name SYSTEMVERILOG_FILE core/psram.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/ddr_mux3.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/ddr_mux4.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/VexiiRiscv.v
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fma/audio_firmware_memory.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fma/dsp_registers.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fma/mpeg_audio.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fma/mpeg_audiofifo.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fma/mpeg_input_stream_fifo_8k.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/dct_coeff_huffman_decoder.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/ddr_chroma_line_buffer.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/ddr_luma_line_buffer.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/ddr_to_byte_fifo.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/decoder_firmware_memory.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/dualport_shared_ram.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/frameplayer.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/macroblock_worker.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_input_stream_fifo_64k.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_timestamp_fifo.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_video.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/mpeg_video_start_code_decoder.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/sample_rate_converter.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/worker_firmware_memory.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/yuv_frame_adr_fifo.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_demuxer.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_playback_timer.sv
++set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/vmpeg.sv
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -81,6 +81,7 @@
+     output signed [15:0] audio_left,
+     output signed [15:0] audio_right,
+ 
++    output wire mpeg_ram_enabled,
+     output fail_not_enough_words,
+     output fail_too_much_data,
+     input  config_disable_cpu_starve,
+@@ -357,7 +358,6 @@
+     // For the SLAVE we must use autovectoring
+     wire av = iack2;
+ 
+-    wire mpeg_ram_enabled;
+ 
+     wire vmpeg_intreq;
+     wire vmpeg_intack;
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -62,7 +62,19 @@
+     output wire        dram_cke,
+     output wire        dram_ras_n,
+     output wire        dram_cas_n,
+-    output wire        dram_we_n
++    output wire        dram_we_n,
++    output  wire    [21:16] cram0_a,
++    inout   wire    [15:0]  cram0_dq,
++    input   wire            cram0_wait,
++    output  wire            cram0_clk,
++    output  wire            cram0_adv_n,
++    output  wire            cram0_cre,
++    output  wire            cram0_ce0_n,
++    output  wire            cram0_ce1_n,
++    output  wire            cram0_oe_n,
++    output  wire            cram0_we_n,
++    output  wire            cram0_ub_n,
++    output  wire            cram0_lb_n
+ );
+     localparam SDRAM_TEST = PROBE_ONLY == 2;
+     localparam DVC_ROM_TEST = PROBE_ONLY == 3;
+@@ -78,6 +90,19 @@
+         .refclk(host_clk), .rst(1'b0), .outclk({clk_audio, clk30_phase, clk30}),
+         .locked(pll_locked), .fbclk(1'b0), .fboutclk()
+     );
++
++    wire clk_mpeg, mpeg_locked, mpeg_locked_cdi;
++    altera_pll #(
++        .fractional_vco_multiplier("true"), .reference_clock_frequency("74.25 MHz"),
++        .operation_mode("normal"), .number_of_clocks(1),
++        .output_clock_frequency0("60.0 MHz"), .phase_shift0("0 ps"), .duty_cycle0(50),
++        .pll_type("General"), .pll_subtype("General")
++    ) dvc_pll (
++        .refclk(host_clk), .rst(1'b0), .outclk(clk_mpeg),
++        .locked(mpeg_locked), .fbclk(1'b0), .fboutclk()
++    );
++
++    synch_3 lock_mpeg(.i(mpeg_locked), .o(mpeg_locked_cdi), .clk(clk30));
+ 
+     wire pll_locked_cdi, reset_n_cdi, sdram_initialized;
+     reg [1:0] region_mode_boot = 0;
+@@ -145,15 +170,25 @@
+     wire [7:0] nvram_restore_data, nvram_backup_data;
+     wire nvram_restore_write;
+     reg [7:0] refresh_timer = 0;
+-    wire roms_ready = bios_ready && (DVC_ROM_TEST || (slave_populated && !slave_error_cdi));
+-    wire boot_error = bios_error || (!DVC_ROM_TEST && slave_error_cdi);
++    wire dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr;
++    wire [24:0] dvc_addr;
++    wire [15:0] dvc_din;
++    wire dvc_mem_selected = dvc_rd || dvc_wr;
++    reg dvc_read_owner = 0;
++    always @(posedge clk30) begin
++        if (boot_rd || dvc_rd)
++            dvc_read_owner <= dvc_rd;
++    end
++    wire roms_ready = bios_ready && (DVC_ROM_TEST || (slave_populated && !slave_error_cdi)) &&
++                      dvc_ready;
++    wire boot_error = bios_error || (!DVC_ROM_TEST && slave_error_cdi) || dvc_error;
+     wire disc_prefers_ntsc, disc_region_valid;
+     reg [7:0] reset_ticks = 0;
+     wire auto_region_change = region_mode_cdi == 2 && disc_region_valid &&
+                               disc_prefers_ntsc != region_ntsc_boot;
+     wire restart = host_restart || auto_region_change;
+     wire run = !PROBE_ONLY && reset_n_cdi && roms_ready && nvram_idle_cdi &&
+-               !restart && reset_ticks == 0;
++               !restart && reset_ticks == 0 && mpeg_locked_cdi;
+ 
+     // Hold the player in reset while the region setting settles. APF and
+     // the NVRAM loader stay active so the selected disc can be remounted.
+@@ -180,7 +215,7 @@
+     assign setup_done = SDRAM_TEST ? boot_done : slots_complete && assets_done && nvram_ready;
+     // The APF can display the diagnostic even when the emulated CPUs stay in reset.
+     assign running = host_reset_n;
+-    assign slot_ok = bios_ok || slave_ok || nvram_slot_ok;
++    assign slot_ok = bios_ok || slave_ok || nvram_slot_ok || dvc_ok;
+ 
+     // The host sends the wall clock once, before Reset Exit. Keep it stable
+     // across the emulated machine's resets.
+@@ -201,18 +236,30 @@
+         .host_clk(host_clk), .host_request(slot_request_write), .host_slot(slot_id),
+         .host_size(slot_size), .host_ok(bios_ok), .host_complete(slots_complete),
+         .bridge_addr(bridge_addr), .bridge_wr(bridge_wr), .bridge_data(bridge_wr_data),
+-        .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy), .refresh_due(refresh_due),
+-        .mem_data(mem_out), .mem_valid(mem_valid), .address(boot_addr), .write_word(boot_din),
++        .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy || dvc_mem_selected), .refresh_due(refresh_due),
++        .mem_data(mem_out), .mem_valid(mem_valid && !dvc_read_owner), .address(boot_addr), .write_word(boot_din),
+         .wr(boot_wr), .rd(boot_rd), .ready(bios_ready), .error(bios_error), .error_code(bios_error_code)
+     );
+ 
++    cdi_bios_loader #(
++        .SLOT_ID(16'd5), .BRIDGE_BASE(32'h16000000), .PHYSICAL_BASE(25'h0480000), .ROM_BYTES(131072)
++    ) dvc_rom (
++        .host_clk, .host_request(slot_request_write), .host_slot(slot_id),
++        .host_size(slot_size), .host_ok(dvc_ok), .host_complete(slots_complete),
++        .bridge_addr, .bridge_wr, .bridge_data(bridge_wr_data),
++        .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy), .refresh_due,
++        .mem_data(mem_out), .mem_valid(mem_valid && dvc_read_owner),
++        .address(dvc_addr), .write_word(dvc_din), .wr(dvc_wr), .rd(dvc_rd),
++        .ready(dvc_ready), .error(dvc_error), .error_code()
++    );
++
+     cdi_pocket_sdram sdram (
+-        .clk(clk30), .reset(!pll_locked_cdi), .addr(SDRAM_TEST ? test_addr : (run ? cdi_addr : boot_addr)),
+-        .din(SDRAM_TEST ? test_din : (run ? cdi_din : boot_din)),
+-        .rd(run ? cdi_rd : (SDRAM_TEST ? test_rd : boot_rd) || refresh_due),
+-        .wr(SDRAM_TEST ? test_wr : (run ? cdi_wr : boot_wr)),
++        .clk(clk30), .reset(!pll_locked_cdi), .addr(SDRAM_TEST ? test_addr : (run ? cdi_addr : (dvc_mem_selected ? dvc_addr : boot_addr))),
++        .din(SDRAM_TEST ? test_din : (run ? cdi_din : (dvc_mem_selected ? dvc_din : boot_din))),
++        .rd(run ? cdi_rd : (SDRAM_TEST ? test_rd : boot_rd || dvc_rd) || refresh_due),
++        .wr(SDRAM_TEST ? test_wr : (run ? cdi_wr : boot_wr || dvc_wr)),
+         .word_access(run ? cdi_word : 1'b1),
+-        .burst(SDRAM_TEST ? test_rd : (run ? cdi_burst : boot_rd)),
++        .burst(SDRAM_TEST ? test_rd : (run ? cdi_burst : boot_rd || dvc_rd)),
+         .refresh(run ? cdi_refresh : refresh_due),
+         .dout(mem_out), .busy(mem_busy), .burstdata_valid(mem_valid), .initialized(sdram_initialized),
+         .dram_a, .dram_ba, .dram_dq, .dram_dqm, .dram_clk, .dram_cke,
+@@ -298,10 +345,26 @@
+         .nvram_restore_data, .nvram_restore_write, .nvram_backup_data
+     );
+ 
+-    ddr_if dvc_unused();
+-    assign dvc_unused.busy = 0;
+-    assign dvc_unused.rdata = 0;
+-    assign dvc_unused.rdata_ready = 0;
++    ddr_if frame_ddr();
++    wire [22:0] psram_addr;
++    wire psram_read, psram_write, psram_busy, psram_valid;
++    wire [15:0] psram_data, psram_read_data;
++    wire [1:0] psram_byte_enable;
++    cdi_dvc_psram frame_memory (
++        .clk(clk_mpeg), .addr(frame_ddr.addr[20:0]), .read(frame_ddr.read),
++        .write(frame_ddr.write), .burst_count(frame_ddr.burstcnt), .write_data(frame_ddr.wdata),
++        .byte_enable(frame_ddr.byteenable), .busy(frame_ddr.busy), .read_data(frame_ddr.rdata),
++        .read_valid(frame_ddr.rdata_ready), .psram_addr, .psram_read, .psram_write, .psram_data,
++        .psram_byte_enable, .psram_busy, .psram_valid, .psram_read_data
++    );
++    psram #(.CLOCK_SPEED(60.0)) cram (
++        .clk(clk_mpeg), .bank_sel(psram_addr[22]), .addr(psram_addr[21:0]),
++        .write_en(psram_write), .data_in(psram_data),
++        .write_high_byte(psram_byte_enable[1]), .write_low_byte(psram_byte_enable[0]),
++        .read_en(psram_read), .read_avail(psram_valid), .data_out(psram_read_data),
++        .busy(psram_busy),
++        .cram_a(cram0_a), .cram_dq(cram0_dq), .cram_wait(cram0_wait), .cram_clk(cram0_clk), .cram_adv_n(cram0_adv_n), .cram_cre(cram0_cre), .cram_ce0_n(cram0_ce0_n), .cram_ce1_n(cram0_ce1_n), .cram_oe_n(cram0_oe_n), .cram_we_n(cram0_we_n), .cram_ub_n(cram0_ub_n), .cram_lb_n(cram0_lb_n)
++    );
+     bytestream pad_tx(), slave_tx_unused(), aux_tx_unused(), aux_rx_unused();
+     assign aux_rx_unused.write = 0;
+     assign aux_rx_unused.data = 0;
+@@ -315,7 +378,7 @@
+     );
+ 
+     cditop machine (
+-        .clk30, .clk_audio, .clk_mpeg(clk30), .external_reset(!run), .tvmode_pal(!region_ntsc_boot),
++        .clk30, .clk_audio, .clk_mpeg, .external_reset(!run), .tvmode_pal(!region_ntsc_boot),
+         .debug_disable_vcd_clock(1'b0), .debug_activate_vcd_filter(1'b0),
+         .debug_uart_fake_space(1'b0), .debug_force_video_plane(2'b0),
+         .audio_cd_in_tray(cd_audio_disc), .config_audio_mixing(3'd0),
+@@ -325,7 +388,7 @@
+         .sdram_addr(cdi_addr), .sdram_rd(cdi_rd), .sdram_wr(cdi_wr), .sdram_word(cdi_word),
+         .sdram_din(cdi_din), .sdram_dout(mem_out), .sdram_busy(mem_busy),
+         .sdram_burst(cdi_burst), .sdram_refresh(cdi_refresh), .sdram_burstdata_valid(mem_valid),
+-        .ddrif(dvc_unused), .scc68_uart_tx(), .scc68_uart_rx(1'b1),
++        .ddrif(frame_ddr), .scc68_uart_tx(), .scc68_uart_rx(1'b1),
+         .slave_worm_adr, .slave_worm_data, .slave_worm_wr,
+         .nvram_backup_restore_adr(nvram_addr), .nvram_restore_data, .nvram_backup_data,
+         .nvram_restore_write, .nvram_cpu_changed(), .nvram_allow_cpu_access(nvram_idle_cdi),
+@@ -339,23 +402,34 @@
+         .audio_left(audio_left), .audio_right(audio_right),
+         .fail_not_enough_words(), .fail_too_much_data(),
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+-        .config_disable_vmpeg(1'b1), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
++        .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+     end endgenerate
+ 
+     assign video_rgb_clock = clk30;
+     assign video_rgb_clock_90 = clk30_phase;
++    wire dvc_initialized;
++    wire [23:0] rendered_rgb;
++    reg [5:0] line_pixel = 0;
++    always @(posedge clk30) begin
++        if (!video_de) line_pixel <= 0;
++        else if (line_pixel != 63) line_pixel <= line_pixel + 1'b1;
++    end
++    // A thin status stripe shows that the DVC driver configured VMPEG registers.
++    assign video_rgb = run && video_de && line_pixel < 4 ?
++                       (dvc_initialized ? 24'h20d030 : 24'hd09020) : rendered_rgb;
+     wire [23:0] boot_rgb =
+         bios_error_code == 3'd1 ? 24'h2050D0 : // BIOS transfer
+         bios_error_code == 3'd2 ? 24'hC020A0 : // FIFO
+         bios_error_code == 3'd3 ? 24'hD02020 : // SDRAM CRC
++        dvc_error ? 24'hF05000 :
+         slave_error_cdi ? 24'h20A0B0 :
+         roms_ready ? 24'h207040 : 24'h805010;
+     cdi_pocket_video video_output (
+         .clk(clk30), .hsync, .vsync, .hblank, .vblank, .rgb(rgb),
+         .interlaced, .even_field, .next_scaler_slot,
+         .live(run || SDRAM_TEST), .boot_rgb,
+-        .video_rgb, .video_hs, .video_vs, .video_de, .video_skip
++        .video_rgb(rendered_rgb), .video_hs, .video_vs, .video_de, .video_skip
+     );
+     cdi_pocket_audio audio_output (
+         .host_clk, .source_clk(clk30), .run, .left(audio_left), .right(audio_right),
+--- a/fpga/core/core_constraints.sdc
++++ b/fpga/core/core_constraints.sdc
+@@ -9,4 +9,5 @@
+  -group [get_clocks clk_74a] \
+  -group [get_clocks clk_74b] \
+  -group [get_clocks {*cdi_pll*|general[0].gpll~PLL_OUTPUT_COUNTER|divclk *cdi_pll*|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
+- -group [get_clocks {*cdi_pll*|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}]
++ -group [get_clocks {*cdi_pll*|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}] \
++ -group [get_clocks {*dvc_pll*|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}]
+--- a/fpga/core/core_top.v
++++ b/fpga/core/core_top.v
+@@ -261,6 +261,7 @@
+ assign port_tran_sd_dir = 1'b0;     // SD is input and not used
+ 
+ // tie off the rest of the pins we are not using
++`ifdef CDI_POCKET_MONO
+ assign cram0_a = 'h0;
+ assign cram0_dq = {16{1'bZ}};
+ assign cram0_clk = 0;
+@@ -272,6 +273,7 @@
+ assign cram0_we_n = 1;
+ assign cram0_ub_n = 1;
+ assign cram0_lb_n = 1;
++`endif
+ 
+ assign cram1_a = 'h0;
+ assign cram1_dq = {16{1'bZ}};
+@@ -514,7 +516,8 @@
+     .audio_mclk(audio_mclk), .audio_dac(audio_dac), .audio_lrck(audio_lrck),
+     .dram_a(dram_a), .dram_ba(dram_ba), .dram_dq(dram_dq), .dram_dqm(dram_dqm),
+     .dram_clk(dram_clk), .dram_cke(dram_cke), .dram_ras_n(dram_ras_n),
+-    .dram_cas_n(dram_cas_n), .dram_we_n(dram_we_n)
++    .dram_cas_n(dram_cas_n), .dram_we_n(dram_we_n),
++    .cram0_a(cram0_a), .cram0_dq(cram0_dq), .cram0_wait(cram0_wait), .cram0_clk(cram0_clk), .cram0_adv_n(cram0_adv_n), .cram0_cre(cram0_cre), .cram0_ce0_n(cram0_ce0_n), .cram0_ce1_n(cram0_ce1_n), .cram0_oe_n(cram0_oe_n), .cram0_we_n(cram0_we_n), .cram0_ub_n(cram0_ub_n), .cram0_lb_n(cram0_lb_n)
+ );
+ 
+ endmodule

@@ -1,0 +1,80 @@
+--- a/fpga/cdi/scc68070.sv
++++ b/fpga/cdi/scc68070.sv
+@@ -50,6 +50,7 @@
+     output wire debug_byte_read,
+     output wire [7:0] debug_byte_value,
+     output wire debug_word_write,
++    output wire debug_control_write,
+     output wire [23:0] debug_bus_address,
+     output wire [15:0] debug_write_value,
+     input debug_uart_fake_space  // fake permanent receival of spaces to force self test
+@@ -67,6 +68,7 @@
+     assign debug_word_write = clkena_in && !skipFetch && !internal_nWr && internal_lds && internal_uds;
+     assign debug_bus_address = {internal_addr[23:1], !internal_uds};
+     assign debug_write_value = data_out;
++    assign debug_control_write = clkena_in && !skipFetch && !internal_nWr && internal_uds;
+ 
+     wire internal_LDSn;
+     wire internal_UDSn;
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -80,6 +80,7 @@
+     output wire cd_trace_driver_byte_read,
+     output wire [7:0] cd_trace_driver_byte,
+     output wire cd_trace_driver_write,
++    output wire cd_trace_driver_control_write,
+     output wire [23:0] cd_trace_driver_address,
+     output wire [15:0] cd_trace_driver_write_data,
+ 
+@@ -490,7 +491,7 @@
+         .debug_data_read(cd_trace_driver_read), .debug_read_value(cd_trace_driver_data),
+         .debug_byte_read(cd_trace_driver_byte_read), .debug_byte_value(cd_trace_driver_byte),
+         .debug_word_write(cd_trace_driver_write), .debug_bus_address(cd_trace_driver_address),
+-        .debug_write_value(cd_trace_driver_write_data),
++        .debug_write_value(cd_trace_driver_write_data), .debug_control_write(cd_trace_driver_control_write),
+         .req1(cdic_dma_req),
+         .req2(vmpeg_dma_req),
+         .ack1(cdic_dma_ack),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -280,7 +280,7 @@
+     wire [31:0] cd_trace_driver_pc;
+     wire cd_trace_driver_read;
+     wire [15:0] cd_trace_driver_data;
+-    wire cd_trace_driver_byte_read, cd_trace_driver_write;
++    wire cd_trace_driver_byte_read, cd_trace_driver_write, cd_trace_driver_control_write;
+     wire [7:0] cd_trace_driver_byte;
+     wire [23:0] cd_trace_driver_address;
+     wire [15:0] cd_trace_driver_write_data;
+@@ -412,7 +412,7 @@
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
+         .cd_trace_stop_context, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
+         .cd_trace_driver_byte_read, .cd_trace_driver_byte, .cd_trace_driver_write,
+-        .cd_trace_driver_address, .cd_trace_driver_write_data,
++        .cd_trace_driver_address, .cd_trace_driver_write_data, .cd_trace_driver_control_write,
+         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
+         .audio_left(audio_left), .audio_right(audio_right),
+         .fail_not_enough_words(), .fail_too_much_data(),
+@@ -434,7 +434,7 @@
+     always @(posedge clk30)
+         trace_play_previous <= run && dvc_trace_play;
+ 
+-    cdi_dvc_trace trace_recorder (
++    cdi_dvc_trace #(.BUFFER_TRACE(1)) trace_recorder (
+         .clk(clk30), .reset(!run || cd_img_mount), .play(dvc_trace_play),
+         .events({trace_play_previous && !dvc_trace_play, cd_stop_sector_delivery,
+                  dvc_trace_events[5:1], trace_read_error, trace_cache_miss, dvc_trace_events[0]}),
+@@ -442,11 +442,11 @@
+         .driver_pc(cd_trace_driver_pc), .driver_read(cd_trace_driver_read), .driver_data(cd_trace_driver_data),
+         .driver_byte_read(cd_trace_driver_byte_read), .driver_byte(cd_trace_driver_byte),
+         .driver_write(cd_trace_driver_write), .driver_address(cd_trace_driver_address),
+-        .driver_write_data(cd_trace_driver_write_data),
++        .driver_write_data(cd_trace_driver_write_data), .driver_control_write(cd_trace_driver_control_write),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );
+-    cdi_dvc_trace_screen trace_output (
++    cdi_dvc_trace_screen #(.BUFFER_TRACE(1)) trace_output (
+         .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+         .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),

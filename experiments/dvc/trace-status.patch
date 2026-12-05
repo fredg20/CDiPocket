@@ -1,0 +1,86 @@
+--- a/fpga/cdi/scc68070.sv
++++ b/fpga/cdi/scc68070.sv
+@@ -47,6 +47,11 @@
+     output wire [31:0] debug_exec_pc,
+     output wire debug_data_read,
+     output wire [15:0] debug_read_value,
++    output wire debug_byte_read,
++    output wire [7:0] debug_byte_value,
++    output wire debug_word_write,
++    output wire [23:0] debug_bus_address,
++    output wire [15:0] debug_write_value,
+     input debug_uart_fake_space  // fake permanent receival of spaces to force self test
+ );
+ 
+@@ -57,6 +62,11 @@
+     wire [31:0] internal_addr;
+     assign debug_data_read = clkena_in && !skipFetch && busstate == 2'b10 && internal_lds && internal_uds;
+     assign debug_read_value = internal_data_in;
++    assign debug_byte_read = clkena_in && !skipFetch && busstate == 2'b10 && (internal_lds ^ internal_uds);
++    assign debug_byte_value = internal_uds ? internal_data_in[15:8] : internal_data_in[7:0];
++    assign debug_word_write = clkena_in && !skipFetch && !internal_nWr && internal_lds && internal_uds;
++    assign debug_bus_address = {internal_addr[23:1], !internal_uds};
++    assign debug_write_value = data_out;
+ 
+     wire internal_LDSn;
+     wire internal_UDSn;
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -77,6 +77,11 @@
+     output wire [31:0] cd_trace_driver_pc,
+     output wire cd_trace_driver_read,
+     output wire [15:0] cd_trace_driver_data,
++    output wire cd_trace_driver_byte_read,
++    output wire [7:0] cd_trace_driver_byte,
++    output wire cd_trace_driver_write,
++    output wire [23:0] cd_trace_driver_address,
++    output wire [15:0] cd_trace_driver_write_data,
+ 
+     input  cd_img_mount,
+     input  cd_img_mounted,
+@@ -483,6 +488,9 @@
+         .bypass_uart_rts(scc68070_rts),
+         .debug_uart_fake_space, .debug_exec_pc,
+         .debug_data_read(cd_trace_driver_read), .debug_read_value(cd_trace_driver_data),
++        .debug_byte_read(cd_trace_driver_byte_read), .debug_byte_value(cd_trace_driver_byte),
++        .debug_word_write(cd_trace_driver_write), .debug_bus_address(cd_trace_driver_address),
++        .debug_write_value(cd_trace_driver_write_data),
+         .req1(cdic_dma_req),
+         .req2(vmpeg_dma_req),
+         .ack1(cdic_dma_ack),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -280,8 +280,12 @@
+     wire [31:0] cd_trace_driver_pc;
+     wire cd_trace_driver_read;
+     wire [15:0] cd_trace_driver_data;
+-    wire [5:0] trace_driver_seen;
+-    wire [95:0] trace_driver_values;
++    wire cd_trace_driver_byte_read, cd_trace_driver_write;
++    wire [7:0] cd_trace_driver_byte;
++    wire [23:0] cd_trace_driver_address;
++    wire [15:0] cd_trace_driver_write_data;
++    wire [9:0] trace_driver_seen;
++    wire [159:0] trace_driver_values;
+     wire cd_stop_sector_delivery, cd_img_mount, cd_img_mounted, cd_audio_disc;
+     cdi_pocket_disc disc (
+         .host_clk, .host_ready(host_reset_n),
+@@ -407,6 +411,8 @@
+         .cd_data, .cd_data_valid,
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
+         .cd_trace_stop_context, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
++        .cd_trace_driver_byte_read, .cd_trace_driver_byte, .cd_trace_driver_write,
++        .cd_trace_driver_address, .cd_trace_driver_write_data,
+         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
+         .audio_left(audio_left), .audio_right(audio_right),
+         .fail_not_enough_words(), .fail_too_much_data(),
+@@ -434,6 +440,9 @@
+                  dvc_trace_events[5:1], trace_read_error, trace_cache_miss, dvc_trace_events[0]}),
+         .cdic_context(cd_trace_stop_context), .stop_context(trace_stop_context),
+         .driver_pc(cd_trace_driver_pc), .driver_read(cd_trace_driver_read), .driver_data(cd_trace_driver_data),
++        .driver_byte_read(cd_trace_driver_byte_read), .driver_byte(cd_trace_driver_byte),
++        .driver_write(cd_trace_driver_write), .driver_address(cd_trace_driver_address),
++        .driver_write_data(cd_trace_driver_write_data),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );

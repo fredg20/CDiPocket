@@ -1,0 +1,80 @@
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -370,35 +370,33 @@
+     );
+ 
+     ddr_if frame_ddr();
+-    wire [22:0] psram_addr;
+-    wire [1:0] psram_read, psram_write, psram_busy, psram_valid;
++    wire [1:0] psram_read, psram_write;
++    wire psram_busy;
+     wire [1:0] psram_read_count = {1'b0, psram_read[0]} + {1'b0, psram_read[1]};
+     wire [1:0] psram_write_count = {1'b0, psram_write[0]} + {1'b0, psram_write[1]};
+-    wire [31:0] psram_data, psram_read_data;
+-    wire [3:0] psram_byte_enable;
+-    cdi_dvc_psram #(.PORTS(2)) frame_memory (
++    wire [21:16] psram_a;
++    wire [1:0] psram_ce_n;
++    wire [3:0] psram_byte_n;
++    wire psram_clk, psram_adv_n, psram_cre, psram_oe_n, psram_we_n;
++    cdi_dvc_psram_burst frame_memory (
+         .clk(clk_mpeg), .addr(frame_ddr.addr[20:0]), .read(frame_ddr.read),
+         .write(frame_ddr.write), .burst_count(frame_ddr.burstcnt), .write_data(frame_ddr.wdata),
+         .byte_enable(frame_ddr.byteenable), .busy(frame_ddr.busy), .read_data(frame_ddr.rdata),
+-        .read_valid(frame_ddr.rdata_ready), .psram_addr, .psram_read, .psram_write, .psram_data,
+-        .psram_byte_enable, .psram_busy, .psram_valid, .psram_read_data
+-    );
+-    psram #(.CLOCK_SPEED(60.0)) cram0 (
+-        .clk(clk_mpeg), .bank_sel(psram_addr[22]), .addr(psram_addr[21:0]),
+-        .write_en(psram_write[0]), .data_in(psram_data[0 +: 16]),
+-        .write_high_byte(psram_byte_enable[1]), .write_low_byte(psram_byte_enable[0]),
+-        .read_en(psram_read[0]), .read_avail(psram_valid[0]), .data_out(psram_read_data[0 +: 16]),
+-        .busy(psram_busy[0]),
+-        .cram_a(cram0_a), .cram_dq(cram0_dq), .cram_wait(cram0_wait), .cram_clk(cram0_clk), .cram_adv_n(cram0_adv_n), .cram_cre(cram0_cre), .cram_ce0_n(cram0_ce0_n), .cram_ce1_n(cram0_ce1_n), .cram_oe_n(cram0_oe_n), .cram_we_n(cram0_we_n), .cram_ub_n(cram0_ub_n), .cram_lb_n(cram0_lb_n)
+-    );
+-    psram #(.CLOCK_SPEED(60.0)) cram1 (
+-        .clk(clk_mpeg), .bank_sel(psram_addr[22]), .addr(psram_addr[21:0]),
+-        .write_en(psram_write[1]), .data_in(psram_data[16 +: 16]),
+-        .write_high_byte(psram_byte_enable[3]), .write_low_byte(psram_byte_enable[2]),
+-        .read_en(psram_read[1]), .read_avail(psram_valid[1]), .data_out(psram_read_data[16 +: 16]),
+-        .busy(psram_busy[1]),
+-        .cram_a(cram1_a), .cram_dq(cram1_dq), .cram_wait(cram1_wait), .cram_clk(cram1_clk), .cram_adv_n(cram1_adv_n), .cram_cre(cram1_cre), .cram_ce0_n(cram1_ce0_n), .cram_ce1_n(cram1_ce1_n), .cram_oe_n(cram1_oe_n), .cram_we_n(cram1_we_n), .cram_ub_n(cram1_ub_n), .cram_lb_n(cram1_lb_n)
+-    );
++        .read_valid(frame_ddr.rdata_ready), .trace_read(psram_read), .trace_write(psram_write),
++        .trace_busy(psram_busy), .ram_a(psram_a), .ram0_dq(cram0_dq), .ram1_dq(cram1_dq),
++        .ram_wait({cram1_wait, cram0_wait}), .ram_clk(psram_clk), .ram_adv_n(psram_adv_n),
++        .ram_cre(psram_cre), .ram_ce_n(psram_ce_n), .ram_oe_n(psram_oe_n),
++        .ram_we_n(psram_we_n), .ram_byte_n(psram_byte_n)
++    );
++    assign cram0_a = psram_a, cram1_a = psram_a;
++    assign cram0_clk = psram_clk, cram1_clk = psram_clk;
++    assign cram0_adv_n = psram_adv_n, cram1_adv_n = psram_adv_n;
++    assign cram0_cre = psram_cre, cram1_cre = psram_cre;
++    assign cram0_oe_n = psram_oe_n, cram1_oe_n = psram_oe_n;
++    assign cram0_we_n = psram_we_n, cram1_we_n = psram_we_n;
++    assign cram0_ce0_n = psram_ce_n[0], cram1_ce0_n = psram_ce_n[1];
++    assign cram0_ce1_n = 1'b1, cram1_ce1_n = 1'b1;
++    assign {cram1_ub_n, cram1_lb_n, cram0_ub_n, cram0_lb_n} = psram_byte_n;
+     bytestream pad_tx(), slave_tx_unused(), aux_tx_unused(), aux_rx_unused();
+     assign aux_rx_unused.write = 0;
+     assign aux_rx_unused.data = 0;
+@@ -442,7 +440,7 @@
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+         .dvc_trace_play, .dvc_trace_events,
+         .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample, .trace_video_ready,
+-        .trace_psram_activity({psram_write_count, psram_read_count, |psram_busy, frame_ddr.busy}),
++        .trace_psram_activity({psram_write_count, psram_read_count, psram_busy, frame_ddr.busy}),
+         .trace_profile_valid, .trace_profile_values,
+         .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+--- a/fpga/ap_core.qsf
++++ b/fpga/ap_core.qsf
+@@ -757,7 +757,7 @@
+ set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
+ 
+ set_global_assignment -name SEARCH_PATH ../rtl
+-set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_dvc_psram.sv
++set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_dvc_psram_burst.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE core/psram.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/ddr_mux3.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/ddr_mux4.sv

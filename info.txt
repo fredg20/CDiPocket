@@ -1,0 +1,12 @@
+CD-i Pocket
+
+Philips CD-i Mono I. The system menu is available without a disc.
+Requires boot0.rom (CD-i BIOS) and boot1.rom (SLAVE firmware).
+Amber: loading or verifying the BIOS. Red: ROM transfer or memory verification error.
+
+Optional Digital Video Cartridge: place a 128 KiB boot2.rom in Assets/cdi/common.
+Save in the game, then use Quit to write the shared CD-i NVRAM to the card.
+
+Place a single-track CUE and its BIN in the same folder under Assets/cdi/common.
+Select the CUE under CD-i Disc in Core Settings after the Philips menu appears.
+Raw BIN images also work. Convert multi-track CUEs and audio discs to CDIP.

@@ -1,0 +1,132 @@
+--- a/rtl/mpeg/fmv/mpeg_video.sv
++++ b/rtl/mpeg/fmv/mpeg_video.sv
+@@ -17,6 +17,9 @@
+     input  [7:0] data_byte,
+     input        data_strobe,
+     output       fifo_full,
++    input        trace_capture_decoder,
++    output reg   trace_decoder_valid = 0,
++    output reg [95:0] trace_decoder_sample = 0,
+ 
+     ddr_if.to_host ddrif,
+ 
+@@ -656,6 +659,33 @@
+ 
+     bit [31:0] soft_state1  /*verilator public_flat_rd*/ = 0;
+     bit [31:0] debug_out  /*verilator public_flat_rd*/ = 0;
++
++    // Take a coherent sample in the decoder clock domain before teardown.
++    wire decoder_capture_mpeg, decoder_sample_clk30;
++    reg [95:0] decoder_sample_mpeg;
++    flag_cross_domain decoder_trace_request (
++        .clk_a(clk30), .clk_b(clk_mpeg),
++        .flag_in_clk_a(trace_capture_decoder), .flag_out_clk_b(decoder_capture_mpeg)
++    );
++    always @(posedge clk_mpeg) begin
++        if (decoder_capture_mpeg) begin
++            decoder_sample_mpeg <= {3'd0, pictures_in_output_fifo_clk_mpeg, soft_state1[7:0],
++                                    imem_cmd_payload_address_1[15:0],
++                                    3'd0, mpeg_stream_fifo_write_adr_clk_mpeg,
++                                    3'd0, mpeg_stream_fifo_read_adr};
++        end
++    end
++    flag_cross_domain decoder_trace_response (
++        .clk_a(clk_mpeg), .clk_b(clk30),
++        .flag_in_clk_a(decoder_capture_mpeg), .flag_out_clk_b(decoder_sample_clk30)
++    );
++    always @(posedge clk30) begin
++        if (reset) trace_decoder_valid <= 0;
++        else if (decoder_sample_clk30) begin
++            trace_decoder_sample <= decoder_sample_mpeg;
++            trace_decoder_valid <= 1;
++        end
++    end
+ 
+     wire expose_frame_struct_adr  /*verilator public_flat_rd*/;
+     wire expose_frame_y_adr  /*verilator public_flat_rd*/;
+--- a/rtl/vmpeg.sv
++++ b/rtl/vmpeg.sv
+@@ -43,6 +43,9 @@
+     input debug_activate_vcd_filter,
+     output wire trace_play,
+     output wire [5:0] trace_events,
++    input trace_capture_decoder,
++    output wire trace_decoder_valid,
++    output wire [95:0] trace_decoder_sample,
+     output bit mpeg_ram_enabled  // Prohibits detection of MPEG RAM by the OS RAM crawler
+ );
+     wire access = cs && (uds || lds);
+@@ -155,6 +158,7 @@
+         .data_byte(mpeg_data),
+         .data_strobe(fmv_data_valid && fmv_packet_body),
+         .fifo_full(fmv_fifo_full),
++        .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample,
+         .ddrif,
+         .vcd_pixel_clock(vcd_pixel_clock && !debug_disable_vcd_clock),
+         .debug_activate_vcd_filter,
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -94,6 +94,9 @@
+     output wire mpeg_ram_enabled,
+     output wire dvc_trace_play,
+     output wire [5:0] dvc_trace_events,
++    input trace_capture_decoder,
++    output wire trace_decoder_valid,
++    output wire [95:0] trace_decoder_sample,
+     output fail_not_enough_words,
+     output fail_too_much_data,
+     input  config_disable_cpu_starve,
+@@ -390,6 +393,8 @@
+     assign mpeg_ram_enabled = 0;
+     assign dvc_trace_play = 0;
+     assign dvc_trace_events = 0;
++    assign trace_decoder_valid = 0;
++    assign trace_decoder_sample = 0;
+     assign mpeg_dsp_volume = '0;
+     assign mpeg_audio_left = 0;
+     assign mpeg_audio_right = 0;
+@@ -420,6 +425,7 @@
+         .debug_activate_vcd_filter,
+         .mpeg_ram_enabled(mpeg_ram_enabled),
+         .trace_play(dvc_trace_play), .trace_events(dvc_trace_events),
++        .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample,
+         .hsync(HSync),
+         .vsync(VSync),
+         .hblank(HBlank),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -418,6 +418,7 @@
+         .fail_not_enough_words(), .fail_too_much_data(),
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+         .dvc_trace_play, .dvc_trace_events,
++        .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample,
+         .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+     end endgenerate
+@@ -428,6 +429,13 @@
+     wire [23:0] rendered_rgb, trace_rgb;
+     wire dvc_trace_play, trace_armed, trace_overlay;
+     wire [5:0] dvc_trace_events;
++    wire trace_decoder_valid;
++    wire [95:0] trace_decoder_sample;
++    reg trace_capture_decoder = 0;
++    always @(posedge clk30)
++        trace_capture_decoder <= run && cd_trace_driver_write &&
++                                 cd_trace_driver_pc == 32'h0042a60c &&
++                                 cd_trace_driver_write_data == 16'h00f4;
+     wire [9:0] trace_seen;
+     wire [159:0] trace_times;
+     reg trace_play_previous = 0;
+@@ -446,10 +454,11 @@
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );
+-    cdi_dvc_trace_screen #(.BUFFER_TRACE(1)) trace_output (
++    cdi_dvc_trace_screen #(.BUFFER_TRACE(1), .DECODER_TRACE(1)) trace_output (
+         .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+         .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
++        .decoder_valid(trace_decoder_valid), .decoder_sample(trace_decoder_sample),
+         .overlay(trace_overlay), .overlay_rgb(trace_rgb)
+     );
+     assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;

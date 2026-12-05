@@ -1,0 +1,184 @@
+--- a/fpga/cdi/tg68k/TG68KdotC_Kernel.vhd
++++ b/fpga/cdi/tg68k/TG68KdotC_Kernel.vhd
+@@ -135,6 +135,7 @@
+ 		FC							: out std_logic_vector(2 downto 0);
+ 		clr_berr					: out std_logic;
+ -- for debug
++		exec_pc_out : out std_logic_vector(31 downto 0);
+ 		skipFetch				: out std_logic;
+ 		regin_out				: out std_logic_vector(31 downto 0);
+ 		CACR_out					: out std_logic_vector( 3 downto 0);
+@@ -436,6 +437,7 @@
+ -- Bus control
+ -----------------------------------------------------------------------------
+    regin_out <= regin;
++   exec_pc_out <= exe_pc;
+ 
+ 
+ 	nWr <= '0' WHEN state="11" ELSE '1';
+--- a/fpga/cdi/tg68k/tg68dotc_verilog_wrapper.vhd
++++ b/fpga/cdi/tg68k/tg68dotc_verilog_wrapper.vhd
+@@ -17,6 +17,7 @@
+       nWr            : out std_logic;
+       nUDS, nLDS     : out std_logic;
+       nResetOut      : out std_logic;
++      exec_pc_out    : out std_logic_vector(31 downto 0);
+       skipFetch      : out std_logic
+   );
+ end entity;
+@@ -42,6 +43,7 @@
+       nUDS => nUDS,
+       nLDS => nLDS,
+       nResetOut => nResetOut,
++      exec_pc_out => exec_pc_out,
+       skipFetch => skipFetch
+     );
+ 
+--- a/fpga/cdi/tg68k/TG68K.vhd
++++ b/fpga/cdi/tg68k/TG68K.vhd
+@@ -87,6 +87,7 @@
+       nWr            : out std_logic;
+       nUDS, nLDS     : out std_logic;
+       nResetOut      : out std_logic;
++      exec_pc_out    : out std_logic_vector(31 downto 0);
+       skipFetch      : out std_logic
+ --      longword       : out std_logic;
+ --      clr_berr       : out std_logic;
+@@ -167,6 +168,7 @@
+       nUDS => uds_in,            -- : out std_logic;
+       nLDS => lds_in,            -- : out std_logic;
+       nResetOut => nResetOut,    -- : out std_logic;
++      exec_pc_out => open,
+       skipFetch => skipFetch     -- : out std_logic
+    );
+  
+--- a/fpga/cdi/scc68070.sv
++++ b/fpga/cdi/scc68070.sv
+@@ -44,6 +44,7 @@
+     output bypass_uart_rts,
+ 
+     // Debugging
++    output wire [31:0] debug_exec_pc,
+     input debug_uart_fake_space  // fake permanent receival of spaces to force self test
+ );
+ 
+@@ -232,6 +233,7 @@
+         .nUDS(internal_UDSn),
+         .nLDS(internal_LDSn),
+         .nResetOut(nResetOut),
++        .exec_pc_out(debug_exec_pc),
+         .skipFetch(skipFetch)
+     );
+     /*verilator tracing_on*/
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -73,7 +73,7 @@
+     output cd_sector_tick,
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
+-    output wire [127:0] cd_trace_stop_context,
++    output wire [159:0] cd_trace_stop_context,
+ 
+     input  cd_img_mount,
+     input  cd_img_mounted,
+@@ -109,6 +109,7 @@
+ 
+     bit [15:0] data_in;
+     wire [15:0] cpu_data_out;
++    wire [31:0] debug_exec_pc;
+     wire [23:1] addr;
+     wire [23:0] addr_byte  /*verilator public_flat_rd*/ = {addr[23:1], 1'b0};
+ 
+@@ -347,7 +348,7 @@
+         .cd_sector_tick,
+         .cd_sector_delivered,
+         .cd_stop_sector_delivery,
+-        .trace_stop_context(cd_trace_stop_context),
++        .trace_cpu_pc(debug_exec_pc), .trace_stop_context(cd_trace_stop_context),
+         .audio_left(cdic_audio_left),
+         .audio_right(cdic_audio_right),
+         .sample_tick37,
+@@ -476,7 +477,7 @@
+         .uart_rx(scc68_uart_rx),
+         .bypass_uart_rx(scc68070_bypass_serial_in),
+         .bypass_uart_rts(scc68070_rts),
+-        .debug_uart_fake_space,
++        .debug_uart_fake_space, .debug_exec_pc,
+         .req1(cdic_dma_req),
+         .req2(vmpeg_dma_req),
+         .ack1(cdic_dma_ack),
+--- a/fpga/cdi/cdic.sv
++++ b/fpga/cdi/cdic.sv
+@@ -37,7 +37,8 @@
+     input cd_sector_tick,
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
+-    output wire [127:0] trace_stop_context,
++    input wire [31:0] trace_cpu_pc,
++    output wire [159:0] trace_stop_context,
+ 
+     // Audio out
+     output signed [15:0] audio_left,
+@@ -65,8 +66,9 @@
+ 
+     bit [15:0] command_register = 0;
+     bit [15:0] trace_stop_cause, trace_last_dbuf, trace_read_command;
++    bit [31:0] trace_stop_pc, trace_dbuf_pc;
+     bit [15:0] trace_sector_ms, trace_sector_fmode;
+-    assign trace_stop_context = {trace_sector_fmode, trace_sector_ms, time_register[15:0], time_register[31:16],
++    assign trace_stop_context = {trace_stop_pc[15:0], trace_stop_pc[31:16], trace_sector_fmode, trace_sector_ms, time_register[15:0], time_register[31:16],
+                                  trace_read_command, trace_last_dbuf, command_register,
+                                  trace_stop_cause};
+ 
+@@ -379,6 +381,8 @@
+             time_register <= 0;
+             command_register <= 0;
+             trace_last_dbuf <= 0;
++            trace_stop_pc <= 0;
++            trace_dbuf_pc <= 0;
+             trace_read_command <= 0;
+             trace_sector_ms <= 0;
+             trace_sector_fmode <= 0;
+@@ -655,6 +659,7 @@
+                         cd_reading_active <= 0;
+                         cd_stop_sector_delivery <= 1;
+                         trace_stop_cause <= 16'h0023;
++                        trace_stop_pc <= trace_dbuf_pc;
+                         // It might be tempting to do x_buffer_register[15] <= 1'b1; immediately here.
+                         // But it won't work. It needs to be delayed. xbuf15_set_cnt will do the job
+                     end
+@@ -666,6 +671,7 @@
+                         cd_reading_active <= 0;
+                         cd_stop_sector_delivery <= 1;
+                         trace_stop_cause <= 16'h0024;
++                        trace_stop_pc <= trace_dbuf_pc;
+                     end
+                     16'h2b: begin
+                         // Unknown purpose
+@@ -840,6 +846,7 @@
+                             $display("CDIC Write Data Buffer Register %x %x", address[13:1], din);
+                             data_buffer_register <= din;
+                             trace_last_dbuf <= din;
++                            trace_dbuf_pc <= trace_cpu_pc;
+ 
+                             if (din[15]) execute_command <= 1;
+                             if (!din[14]) begin
+@@ -847,6 +854,7 @@
+                                 cd_reading_active <= 0;
+                                 cd_stop_sector_delivery <= 1;
+                                 trace_stop_cause <= 16'hdb14;
++                                trace_stop_pc <= trace_cpu_pc;
+ 
+                                 // TODO is this accurate?
+                                 data_target_buffer <= 0;
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -276,7 +276,7 @@
+     wire [15:0] cd_data;
+     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
+     wire trace_cache_miss, trace_read_error;
+-    wire [127:0] cd_trace_stop_context, trace_stop_context;
++    wire [159:0] cd_trace_stop_context, trace_stop_context;
+     wire cd_stop_sector_delivery, cd_img_mount, cd_img_mounted, cd_audio_disc;
+     cdi_pocket_disc disc (
+         .host_clk, .host_ready(host_reset_n),

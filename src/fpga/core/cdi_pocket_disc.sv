@@ -1,0 +1,624 @@
+// A raw BIN, selected directly or through a CUE, carries one MODE2 track.
+// A .cdip image also carries the Q subchannel and the TOC frames.
+module cdi_pocket_disc #(
+    parameter [5:0] MOUNT_DELAY = 30
+) (
+    input  wire        host_clk,
+    input  wire        host_ready,
+    input  wire        slots_complete,
+    input  wire        slot_update,
+    input  wire [15:0] slot_update_id,
+    input  wire [31:0] slot_update_size,
+    input  wire        bridge_rd,
+    input  wire        bridge_wr,
+    input  wire [31:0] bridge_addr,
+    input  wire [31:0] bridge_data,
+    output wire        path_selected,
+    output wire [31:0] path_rd_data,
+    output reg         target_read = 0,
+    output reg         target_getfile = 0,
+    output reg         target_openfile = 0,
+    output reg  [15:0] target_slot = 2,
+    output reg  [31:0] target_offset = 0,
+    output reg  [31:0] target_length = 0,
+    input  wire        target_done,
+    input  wire [2:0]  target_error,
+
+    input  wire        clk,
+    input  wire        run,
+    input  wire        sector_tick,
+    input  wire [31:0] seek_lba,
+    input  wire        seek,
+    input  wire        stop,
+    output reg         mount = 0,
+    output reg         mounted = 0,
+    output reg         audio_disc = 0,
+    output reg         disc_prefers_ntsc = 0,
+    output wire        disc_region_valid,
+    output reg  [15:0] cd_data = 0,
+    output reg         cd_data_valid = 0,
+    output reg         delivered = 0
+);
+    localparam [15:0] SLOT = 2;
+    localparam [15:0] CUE_BIN_SLOT = 4;
+    localparam MAX_CUE_BYTES = 4096;
+    localparam [31:0] BUFFER_ADDR = 32'h12000000;
+    localparam SECTOR_BYTES = 2352;
+    localparam SECTOR_WORDS = 1176;
+    localparam FRAME_WORDS = SECTOR_WORDS + 12 + 96;
+    localparam [18:0] FIRST_LBA = 150;
+    localparam [31:0] TOC_LBA = 32'hffff0000;
+    localparam MAX_SECTORS = 100 * 60 * 75 - FIRST_LBA - 1;
+    localparam PACKED_BYTES = SECTOR_BYTES + 24;
+    localparam HEADER_BYTES = 4096;
+    localparam PACKED_REMAINDER = 1024;
+    localparam MAX_IMAGE_BYTES = HEADER_BYTES + MAX_SECTORS * PACKED_BYTES + SECTOR_BYTES - 1;
+
+    // Mirror the initial slot's size from APF's ID/size table. Runtime
+    // replacements use 008A, including a replacement with the same size.
+    reg [31:0] initial_size = 0;
+    reg initial_complete = 0;
+    wire table_write = bridge_wr && bridge_addr[31:8] == 24'hf80020;
+    reg [31:0] disc_entries = 0, bin_entries = 0;
+    wire bin_table_write = table_write && bridge_addr[2] && bin_entries[bridge_addr[7:3]];
+    always @(posedge host_clk) begin
+        if (table_write && !bridge_addr[2]) begin
+            disc_entries[bridge_addr[7:3]] <= bridge_data == {16'd0, SLOT};
+            bin_entries[bridge_addr[7:3]] <= bridge_data == {16'd0, CUE_BIN_SLOT};
+        end
+        if (table_write && bridge_addr[2] && disc_entries[bridge_addr[7:3]])
+            initial_size <= bridge_data;
+        initial_complete <= slots_complete;
+    end
+
+    // A nonzero remainder distinguishes the packed format from a raw BIN.
+    reg [31:0] dividend = 0;
+    reg [11:0] remainder = 0;
+    reg [5:0] divide_left = 0;
+    reg [31:0] queued_size = 0, image_size = 0;
+    reg media_queued = 0;
+    reg [18:0] disc_sectors_host = 0;
+    reg packed_host = 0, audio_disc_host = 0, cue_host = 0;
+    reg [8:0] toc_frames_host = 12;
+    reg media_changed_host = 0, preparing_host = 0, ntsc_host = 0;
+    wire disc_updated = slot_update && slot_update_id == SLOT;
+    wire initial_media = slots_complete && !initial_complete;
+    wire new_media = disc_updated || initial_media;
+    wire [31:0] media_size = disc_updated ? slot_update_size : initial_size;
+    wire [12:0] divide_trial = {remainder, dividend[31]};
+    wire divide_bit = divide_trial >= SECTOR_BYTES;
+    wire [12:0] divide_remainder = divide_bit ? divide_trial - SECTOR_BYTES : divide_trial;
+    wire [31:0] divide_next = {dividend[30:0], divide_bit};
+
+    // Four consecutive sectors per cache bank. The two clock domains pass
+    // ownership by toggle; request and result fields stay stable in transit.
+    reg [31:0] cache_ram [0:8191];
+    reg [12:0] cache_read_addr = 0;
+    reg [31:0] cache_word;
+    always @(posedge clk)
+        cache_word <= cache_ram[cache_read_addr];
+
+    reg request = 0;
+    reg [16:0] request_group = 0;
+    reg [2:0] request_sectors = 0;
+    wire request_host;
+    synch_3 request_sync(.i(request), .o(request_host), .clk(host_clk));
+    reg response = 0;
+    reg response_ok = 0;
+    wire response_core, media_changed;
+    synch_3 response_sync(.i(response), .o(response_core), .clk(clk));
+    synch_3 media_sync(.i(media_changed_host), .o(media_changed), .clk(clk));
+
+    typedef enum logic [3:0] {
+        HOST_IDLE, HOST_GETFILE_START, HOST_GETFILE_WAIT, HOST_PATH_WAIT,
+        HOST_START, HOST_BUSY, HOST_CUE_WAIT, HOST_OPEN_START, HOST_OPEN_WAIT,
+        HOST_OPEN_SIZE, HOST_CLASSIFY, HOST_DIVIDE, HOST_PUBLISH
+    } host_state_t;
+    host_state_t host_state = HOST_IDLE;
+    typedef enum logic [1:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL} read_kind_t;
+    read_kind_t read_kind = READ_SECTORS;
+    reg done_cleared = 0;
+    reg [11:0] words_received = 0;
+    wire [11:0] transfer_words = target_length[13:2];
+    wire buffer_write = bridge_wr && host_state == HOST_BUSY &&
+                       bridge_addr == (BUFFER_ADDR | {18'd0, words_received, 2'b00}) &&
+                       words_received < transfer_words;
+    wire preparing;
+    synch_3 preparing_sync(.i(preparing_host), .o(preparing), .clk(clk));
+
+    reg scan_path = 0, parse_cue = 0;
+    wire path_done, path_ntsc, path_is_cue;
+    wire [7:0] directory_length, append_index, append_data;
+    wire append_byte, cue_done, cue_valid;
+    cdi_disc_path path (
+        .clk(host_clk), .clear(target_getfile), .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data,
+        .scan(scan_path), .append_byte, .append_index, .append_data,
+        .bridge_selected(path_selected), .bridge_rd_data(path_rd_data),
+        .done(path_done), .ntsc(path_ntsc), .cue(path_is_cue), .directory_length
+    );
+
+    // Keep all APF reads word-sized. Read a partial CUE tail as the last
+    // four bytes of the file and discard the overlapping bytes.
+    wire tail_read = read_kind == READ_CUE_TAIL;
+    wire [1:0] tail_overlap = 2'd0 - image_size[1:0];
+    cdi_cue cue (
+        .clk(host_clk), .load_word(buffer_write && (read_kind == READ_CUE || tail_read)),
+        .load_index(tail_read ? image_size[11:2] : words_received[9:0]),
+        .load_data(tail_read ? bridge_data << {tail_overlap, 3'b000} : bridge_data),
+        .start(parse_cue), .file_bytes(image_size[12:0]), .directory_length,
+        .path_write(append_byte), .path_index(append_index), .path_byte(append_data),
+        .done(cue_done), .valid(cue_valid)
+    );
+
+    reg [31:0] opened_size = 0;
+    reg opened_size_seen = 0;
+    reg [23:0] size_wait_ticks = 0;
+    wire bin_slot_updated = slot_update && slot_update_id == CUE_BIN_SLOT;
+
+    reg [31:0] packed_magic, packed_sectors, packed_toc_frames, packed_audio_flag;
+    reg [31:0] toc_ram [0:1023];
+    reg [9:0] toc_read_addr = 0;
+    reg [31:0] toc_word;
+    always @(posedge clk)
+        toc_word <= toc_ram[toc_read_addr];
+
+    // The sector count arrives in the second word of the packed header.
+    // Compute the end offset while the remaining TOC words transfer.
+    reg [31:0] packed_payload_end;
+    always @(posedge host_clk)
+        packed_payload_end <= HEADER_BYTES + packed_sectors[18:0] * PACKED_BYTES;
+    wire valid_header = packed_magic == 32'h43444931 &&
+                        packed_sectors > 0 && packed_sectors <= MAX_SECTORS &&
+                        packed_toc_frames >= 12 && packed_toc_frames <= 306 &&
+                        packed_audio_flag <= 1 && image_size >= packed_payload_end &&
+                        image_size - packed_payload_end < SECTOR_BYTES;
+    wire transfer_ok = target_error == 0 &&
+                       (words_received == transfer_words ||
+                        (buffer_write && words_received == transfer_words - 1'b1));
+    always @(posedge host_clk) begin
+        if (buffer_write) begin
+            if (read_kind == READ_HEADER) begin
+                toc_ram[words_received[9:0]] <= bridge_data;
+                case (words_received)
+                    0: packed_magic <= bridge_data;
+                    1: packed_sectors <= bridge_data;
+                    2: packed_toc_frames <= bridge_data;
+                    3: packed_audio_flag <= bridge_data;
+                    default: ;
+                endcase
+            end else if (read_kind == READ_SECTORS) begin
+                cache_ram[{request_group[0], words_received}] <= bridge_data;
+            end
+        end
+    end
+
+    always @(posedge host_clk) begin
+        target_read <= 0;
+        target_getfile <= 0;
+        target_openfile <= 0;
+        scan_path <= 0;
+        parse_cue <= 0;
+        if ((host_state == HOST_OPEN_WAIT || host_state == HOST_OPEN_SIZE) &&
+            (bin_table_write || bin_slot_updated)) begin
+            opened_size <= bin_table_write ? bridge_data : slot_update_size;
+            opened_size_seen <= 1;
+        end
+        if (new_media) begin
+            preparing_host <= 1;
+            media_queued <= 1;
+            queued_size <= media_size;
+        end
+        case (host_state)
+            HOST_IDLE: if (!new_media && host_ready) begin
+                if (media_queued) begin
+                    media_queued <= 0;
+                    image_size <= queued_size;
+                    response <= request_host;
+                    response_ok <= 0;
+                    disc_sectors_host <= 0;
+                    packed_host <= 0;
+                    audio_disc_host <= 0;
+                    cue_host <= 0;
+                    toc_frames_host <= 12;
+                    ntsc_host <= 0;
+                    host_state <= queued_size == 0 ? HOST_PUBLISH : HOST_GETFILE_START;
+                end else if (request_host != response) begin
+                    target_slot <= cue_host ? CUE_BIN_SLOT : SLOT;
+                    target_offset <= packed_host ? HEADER_BYTES + request_group * (4 * PACKED_BYTES)
+                                                : request_group * (4 * SECTOR_BYTES);
+                    target_length <= packed_host ? request_sectors * PACKED_BYTES : request_sectors * SECTOR_BYTES;
+                    words_received <= 0;
+                    read_kind <= READ_SECTORS;
+                    host_state <= HOST_START;
+                end
+            end
+            HOST_GETFILE_START: begin
+                target_slot <= SLOT;
+                target_getfile <= 1;
+                done_cleared <= 0;
+                host_state <= HOST_GETFILE_WAIT;
+            end
+            HOST_GETFILE_WAIT: begin
+                if (!target_done)
+                    done_cleared <= 1;
+                if (target_done && done_cleared) begin
+                    if (media_queued || new_media)
+                        host_state <= HOST_IDLE;
+                    else if (target_error != 0)
+                        host_state <= HOST_CLASSIFY;
+                    else begin
+                        scan_path <= 1;
+                        host_state <= HOST_PATH_WAIT;
+                    end
+                end
+            end
+            HOST_PATH_WAIT: if (path_done) begin
+                ntsc_host <= path_ntsc;
+                if (media_queued || new_media)
+                    host_state <= HOST_IDLE;
+                else if (!path_is_cue)
+                    host_state <= HOST_CLASSIFY;
+                else if (image_size < 4 || image_size > MAX_CUE_BYTES)
+                    host_state <= HOST_PUBLISH;
+                else begin
+                    target_offset <= 0;
+                    target_length <= {image_size[31:2], 2'b00};
+                    words_received <= 0;
+                    read_kind <= READ_CUE;
+                    host_state <= HOST_START;
+                end
+            end
+            HOST_CLASSIFY: begin
+                dividend <= image_size <= MAX_IMAGE_BYTES ? image_size : 0;
+                remainder <= 0;
+                divide_left <= 32;
+                host_state <= HOST_DIVIDE;
+            end
+            HOST_DIVIDE: if (new_media) begin
+                host_state <= HOST_IDLE;
+            end else begin
+                dividend <= divide_next;
+                remainder <= divide_remainder[11:0];
+                divide_left <= divide_left - 1'b1;
+                if (divide_left == 1) begin
+                    if (!cue_host && divide_remainder == PACKED_REMAINDER && image_size >= HEADER_BYTES + PACKED_BYTES) begin
+                        target_slot <= SLOT;
+                        read_kind <= READ_HEADER;
+                        target_offset <= 0;
+                        target_length <= HEADER_BYTES;
+                        words_received <= 0;
+                        host_state <= HOST_START;
+                    end else begin
+                        disc_sectors_host <= divide_remainder == 0 && divide_next <= MAX_SECTORS ? divide_next[18:0] : 19'd0;
+                        host_state <= HOST_PUBLISH;
+                    end
+                end
+            end
+            HOST_START: begin
+                target_read <= 1;
+                done_cleared <= 0;
+                host_state <= HOST_BUSY;
+            end
+            HOST_BUSY: begin
+                if (buffer_write)
+                    words_received <= words_received + 1'b1;
+                if (!target_done)
+                    done_cleared <= 1;
+                if (target_done && done_cleared) begin
+                    host_state <= HOST_IDLE;
+                    if (read_kind == READ_SECTORS) begin
+                        response_ok <= transfer_ok && !media_queued && !new_media;
+                        response <= request_host;
+                    end else if (!media_queued && !new_media) begin
+                        host_state <= HOST_PUBLISH;
+                        if (read_kind == READ_HEADER) begin
+                            if (transfer_ok && valid_header) begin
+                                packed_host <= 1;
+                                disc_sectors_host <= packed_sectors[18:0];
+                                audio_disc_host <= packed_audio_flag[0];
+                                toc_frames_host <= packed_toc_frames[8:0];
+                                if (packed_audio_flag[0])
+                                    ntsc_host <= 0;
+                            end
+                        end else if (transfer_ok) begin
+                            if (read_kind == READ_CUE && image_size[1:0] != 0) begin
+                                target_offset <= image_size - 32'd4;
+                                target_length <= 4;
+                                words_received <= 0;
+                                read_kind <= READ_CUE_TAIL;
+                                host_state <= HOST_START;
+                            end else begin
+                                parse_cue <= 1;
+                                host_state <= HOST_CUE_WAIT;
+                            end
+                        end
+                    end
+                end
+            end
+            HOST_CUE_WAIT: if (cue_done) begin
+                if (media_queued || new_media)
+                    host_state <= HOST_IDLE;
+                else
+                    host_state <= cue_valid ? HOST_OPEN_START : HOST_PUBLISH;
+            end
+            HOST_OPEN_START: begin
+                if (new_media)
+                    host_state <= HOST_IDLE;
+                else begin
+                    target_slot <= CUE_BIN_SLOT;
+                    target_openfile <= 1;
+                    done_cleared <= 0;
+                    opened_size_seen <= 0;
+                    host_state <= HOST_OPEN_WAIT;
+                end
+            end
+            HOST_OPEN_WAIT: begin
+                if (!target_done)
+                    done_cleared <= 1;
+                if (target_done && done_cleared) begin
+                    if (media_queued || new_media)
+                        host_state <= HOST_IDLE;
+                    else if (target_error != 0)
+                        host_state <= HOST_PUBLISH;
+                    else begin
+                        size_wait_ticks <= 0;
+                        host_state <= HOST_OPEN_SIZE;
+                    end
+                end
+            end
+            HOST_OPEN_SIZE: begin
+                if (media_queued || new_media)
+                    host_state <= HOST_IDLE;
+                else if (opened_size_seen) begin
+                    image_size <= opened_size;
+                    cue_host <= 1;
+                    host_state <= HOST_CLASSIFY;
+                end else if (&size_wait_ticks) begin
+                    host_state <= HOST_PUBLISH;
+                end else begin
+                    size_wait_ticks <= size_wait_ticks + 1'b1;
+                end
+            end
+            HOST_PUBLISH: begin
+                if (!media_queued && !new_media) begin
+                    media_changed_host <= !media_changed_host;
+                    preparing_host <= 0;
+                end
+                host_state <= HOST_IDLE;
+            end
+            default: host_state <= HOST_IDLE;
+        endcase
+    end
+
+    reg seen_media = 0;
+    reg [18:0] disc_sectors = 0;
+    reg packed_disc = 0;
+    reg [8:0] toc_frames = 12;
+    reg [5:0] mount_ticks = 0;
+    reg [1:0] cache_valid = 0;
+    reg [16:0] cache_group [0:1];
+    reg filling = 0, discard_fill = 0, retry_wait = 0;
+    reg reading = 0, toc = 0;
+    reg [18:0] position = 0;
+    wire [18:0] file_sector = position - FIRST_LBA;
+    wire [16:0] group = file_sector[18:2];
+    wire current_hit = cache_valid[group[0]] && cache_group[group[0]] == group;
+    wire [16:0] wanted_group = group + {16'd0, current_hit};
+    wire wanted_hit = cache_valid[wanted_group[0]] &&
+                      cache_group[wanted_group[0]] == wanted_group;
+    wire [18:0] sectors_left = disc_sectors - {wanted_group, 2'b00};
+    wire in_track = position >= FIRST_LBA && file_sector < disc_sectors;
+    wire media_pending = media_changed != seen_media;
+    assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
+    reg streaming = 0, frame_toc = 0, frame_packed = 0;
+    reg [10:0] frame_word = 0;
+    reg [5:0] word_clock = 0;
+    reg [8:0] toc_frame = 0;
+    wire start_frame = sector_tick && !streaming && reading && !seek && !stop &&
+                       !media_pending && !preparing && mounted && (toc || (in_track && current_hit));
+
+    always @(posedge clk) begin
+        mount <= 0;
+        if (media_pending) begin
+            seen_media <= media_changed;
+            disc_sectors <= disc_sectors_host;
+            packed_disc <= packed_host;
+            toc_frames <= toc_frames_host;
+            audio_disc <= audio_disc_host;
+            disc_prefers_ntsc <= ntsc_host;
+            mounted <= 0;
+            mount_ticks <= 0;
+        end else if (!run || preparing) begin
+            mounted <= 0;
+            mount_ticks <= 0;
+        end else if (!mounted && disc_sectors != 0 && sector_tick) begin
+            mount_ticks <= mount_ticks + 1'b1;
+            if (mount_ticks == MOUNT_DELAY) begin
+                mounted <= 1;
+                mount <= 1;
+            end
+        end
+
+        if (sector_tick || seek)
+            retry_wait <= 0;
+        if (filling && response_core == request) begin
+            filling <= 0;
+            discard_fill <= 0;
+            if (response_ok && !discard_fill && !media_pending && !preparing) begin
+                cache_group[request_group[0]] <= request_group;
+                cache_valid[request_group[0]] <= 1;
+            end else
+                retry_wait <= 1;
+        end
+        if (media_pending || preparing) begin
+            cache_valid <= 0;
+            discard_fill <= filling && response_core != request;
+        end else if (run && mounted && reading && !toc && in_track &&
+                     !filling && !retry_wait && !wanted_hit &&
+                     {wanted_group, 2'b00} < disc_sectors &&
+                     !(streaming && cache_read_addr[12] == wanted_group[0]) &&
+                     !seek && !stop) begin
+            request_group <= wanted_group;
+            request_sectors <= sectors_left >= 4 ? 3'd4 : sectors_left[2:0];
+            request <= !request;
+            filling <= 1;
+            cache_valid[wanted_group[0]] <= 0;
+        end
+
+        if (!run || media_pending || preparing || stop) begin
+            reading <= 0;
+        end else if (seek) begin
+            reading <= mounted;
+            toc <= seek_lba == TOC_LBA;
+            position <= seek_lba < 450000 ? seek_lba[18:0] : 19'h7ffff;
+            toc_frame <= 0;
+        end else if (start_frame) begin
+            if (toc)
+                toc_frame <= toc_frame == toc_frames - 1'b1 ? 9'd0 : toc_frame + 1'b1;
+            else
+                position <= position + 1'b1;
+        end
+    end
+
+    // Convert the Q times during the payload. MIN/SEC are computed in BCD
+    // with small subtractors instead of putting a divider on the data path.
+    reg [18:0] relative_left = 0, absolute_left = 0;
+    reg [7:0] relative_min = 0, relative_sec = 0, absolute_min = 0, absolute_sec = 0;
+    reg [7:0] q_control = 0, q_track = 0, q_index = 0;
+    reg q_fixed_time = 0;
+    reg [23:0] q_fixed_msf = 0;
+    function automatic [7:0] bcd_increment(input [7:0] bcd);
+        bcd_increment = bcd + (bcd[3:0] == 9 ? 8'd7 : 8'd1);
+    endfunction
+    function automatic [7:0] frame_bcd(input [6:0] frames);
+        reg [6:0] tens;
+        reg [6:0] units;
+        begin
+            tens = frames / 7'd10;
+            units = frames - tens * 7'd10;
+            frame_bcd = {tens[3:0], units[3:0]};
+        end
+    endfunction
+
+    always @(posedge clk) begin
+        if (start_frame && !packed_disc) begin
+            relative_left <= toc ? {10'd0, toc_frame} : file_sector;
+            absolute_left <= toc ? disc_sectors + FIRST_LBA : position;
+            relative_min <= 0;
+            relative_sec <= 0;
+            absolute_min <= 0;
+            absolute_sec <= 0;
+            q_control <= !toc || toc_frame < 3 ? 8'h41 : 8'h01;
+            q_track <= toc ? 8'd0 : 8'd1;
+            q_index <= 1;
+            q_fixed_time <= toc && toc_frame < 9;
+            q_fixed_msf <= 24'h000200;
+            if (toc && toc_frame >= 3) begin
+                if (toc_frame < 6) begin
+                    q_index <= 8'ha0;
+                    q_fixed_msf <= 24'h012000;
+                end else if (toc_frame < 9) begin
+                    q_index <= 8'ha1;
+                    q_fixed_msf <= 24'h010000;
+                end else
+                    q_index <= 8'ha2;
+            end
+        end else if (streaming) begin
+            if (relative_left >= 4500) begin
+                relative_left <= relative_left - 19'd4500;
+                relative_min <= bcd_increment(relative_min);
+            end else if (relative_left >= 75) begin
+                relative_left <= relative_left - 19'd75;
+                relative_sec <= bcd_increment(relative_sec);
+            end
+            if (absolute_left >= 4500) begin
+                absolute_left <= absolute_left - 19'd4500;
+                absolute_min <= bcd_increment(absolute_min);
+            end else if (absolute_left >= 75) begin
+                absolute_left <= absolute_left - 19'd75;
+                absolute_sec <= bcd_increment(absolute_sec);
+            end
+        end
+    end
+
+    function automatic [15:0] crc_q_byte(input [15:0] crc, input [7:0] data);
+        reg [15:0] next_crc;
+        begin
+            next_crc = crc ^ {data, 8'd0};
+            for (integer i = 0; i < 8; i = i + 1)
+                next_crc = (next_crc << 1) ^ (next_crc[15] ? 16'h1021 : 16'd0);
+            crc_q_byte = next_crc;
+        end
+    endfunction
+    reg [15:0] q_crc = 0;
+    reg [7:0] q_byte;
+    wire [23:0] q_absolute = q_fixed_time ? q_fixed_msf :
+                              {absolute_min, absolute_sec, frame_bcd(absolute_left[6:0])};
+    always @* begin
+        case (frame_word)
+            SECTOR_WORDS + 0: q_byte = q_control;
+            SECTOR_WORDS + 1: q_byte = q_track;
+            SECTOR_WORDS + 2: q_byte = q_index;
+            SECTOR_WORDS + 3: q_byte = relative_min;
+            SECTOR_WORDS + 4: q_byte = relative_sec;
+            SECTOR_WORDS + 5: q_byte = frame_bcd(relative_left[6:0]);
+            SECTOR_WORDS + 7: q_byte = q_absolute[23:16];
+            SECTOR_WORDS + 8: q_byte = q_absolute[15:8];
+            SECTOR_WORDS + 9: q_byte = q_absolute[7:0];
+            SECTOR_WORDS + 10: q_byte = ~q_crc[15:8];
+            SECTOR_WORDS + 11: q_byte = ~q_crc[7:0];
+            default: q_byte = 0;
+        endcase
+    end
+
+    // Space the words so CDIC can process headers and commit its buffer
+    // before the next 75 Hz tick, even when a seek arrives during delivery.
+    localparam Q_WORDS = 12;
+    wire [10:0] cache_end = frame_packed ? SECTOR_WORDS + Q_WORDS : SECTOR_WORDS;
+    wire [11:0] cache_sector_offset = packed_disc ? 12'(file_sector[1:0] * (PACKED_BYTES / 4))
+                                                  : 12'(file_sector[1:0] * (SECTOR_BYTES / 4));
+    wire [1:0] toc_lane = frame_word[1:0];
+    always @(posedge clk) begin
+        cd_data_valid <= 0;
+        delivered <= 0;
+        if (!run || media_pending || preparing) begin
+            streaming <= 0;
+        end else if (start_frame) begin
+            streaming <= 1;
+            frame_toc <= toc;
+            frame_packed <= packed_disc;
+            frame_word <= 0;
+            word_clock <= 0;
+            q_crc <= 0;
+            cache_read_addr <= {group[0], cache_sector_offset};
+            toc_read_addr <= 10'd4 + toc_frame * 10'd3;
+        end else if (streaming) begin
+            word_clock <= word_clock + 1'b1;
+            if (&word_clock) begin
+                if (frame_word == FRAME_WORDS) begin
+                    streaming <= 0;
+                    delivered <= 1;
+                end else begin
+                    frame_word <= frame_word + 1'b1;
+                    cd_data_valid <= 1;
+                    if (!frame_toc && frame_word < cache_end) begin
+                        cd_data <= frame_word[0] ? cache_word[15:0] : cache_word[31:16];
+                        if (frame_word[0] && frame_word != cache_end - 1'b1)
+                            cache_read_addr <= cache_read_addr + 1'b1;
+                    end else if (frame_packed) begin
+                        cd_data <= 0;
+                        if (frame_toc && frame_word >= SECTOR_WORDS && frame_word < SECTOR_WORDS + Q_WORDS) begin
+                            cd_data <= {8'd0, toc_word[31 - {toc_lane, 3'b000} -: 8]};
+                            if (toc_lane == 2'd3)
+                                toc_read_addr <= toc_read_addr + 1'b1;
+                        end
+                    end else begin
+                        cd_data <= {8'd0, q_byte};
+                        if (frame_word >= SECTOR_WORDS && frame_word < SECTOR_WORDS + 10)
+                            q_crc <= crc_q_byte(q_crc, q_byte);
+                    end
+                end
+            end
+        end
+    end
+endmodule

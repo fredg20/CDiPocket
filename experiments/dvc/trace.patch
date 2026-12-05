@@ -1,0 +1,263 @@
+--- a/fpga/ap_core.qsf
++++ b/fpga/ap_core.qsf
+@@ -784,3 +784,5 @@
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_demuxer.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_playback_timer.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/vmpeg.sv
++
++set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_dvc_trace.sv
+--- a/fpga/cdi/cdic.sv
++++ b/fpga/cdi/cdic.sv
+@@ -37,6 +37,7 @@
+     input cd_sector_tick,
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
++    output wire [127:0] trace_stop_context,
+ 
+     // Audio out
+     output signed [15:0] audio_left,
+@@ -63,6 +64,11 @@
+     bit [15:0] audio_channel_register = 0;
+ 
+     bit [15:0] command_register = 0;
++    bit [15:0] trace_stop_cause, trace_last_dbuf, trace_read_command;
++    bit [15:0] trace_sector_ms, trace_sector_fmode;
++    assign trace_stop_context = {trace_sector_fmode, trace_sector_ms, time_register[15:0], time_register[31:16],
++                                 trace_read_command, trace_last_dbuf, command_register,
++                                 trace_stop_cause};
+ 
+     // Set when writing 1 to data_buffer_register[15]
+     // Reset after the command was accepted
+@@ -356,6 +362,7 @@
+         cd_data_valid_q <= cd_data_valid;
+         cd_seek_lba_valid <= 0;
+         cd_stop_sector_delivery <= 0;
++        trace_stop_cause <= 0;
+ 
+         audio_start_playback <= 0;
+         audio_stop_playback <= 0;
+@@ -371,6 +378,10 @@
+             bus_ack <= 0;
+             time_register <= 0;
+             command_register <= 0;
++            trace_last_dbuf <= 0;
++            trace_read_command <= 0;
++            trace_sector_ms <= 0;
++            trace_sector_fmode <= 0;
+             audio_buffer_register <= 0;
+             dma_control_register <= 0;
+             data_buffer_register <= 0;
+@@ -572,6 +583,8 @@
+                 // This is not the case here as the CD emulator should be
+                 // faster, so we wait until the next sector tick until evaluating it.
+                 if (use_sector_data && sector_word_index != 0) begin
++                    trace_sector_ms <= header_timecode1;
++                    trace_sector_fmode <= {header_timecode2[15:8], header_submode};
+                     assert (sector_word_index == kWordsPerSector);
+                     if (sector_word_index < kWordsPerSector) fail_not_enough_words <= 1;
+                     if (sector_word_index > kWordsPerSector) fail_too_much_data <= 1;
+@@ -621,6 +634,11 @@
+             end
+ 
+             if (execute_command) begin
++                case (command_register)
++                    16'h27, 16'h28, 16'h29, 16'h2a, 16'h2c:
++                        trace_read_command <= command_register;
++                    default: ;
++                endcase
+                 execute_command <= 0;
+                 x_buffer_register[15] <= 1'b0;
+                 read_cdda <= 0;
+@@ -636,6 +654,7 @@
+                         xbuf15_set_cnt <= 3;
+                         cd_reading_active <= 0;
+                         cd_stop_sector_delivery <= 1;
++                        trace_stop_cause <= 16'h0023;
+                         // It might be tempting to do x_buffer_register[15] <= 1'b1; immediately here.
+                         // But it won't work. It needs to be delayed. xbuf15_set_cnt will do the job
+                     end
+@@ -646,6 +665,7 @@
+                         xbuf15_set_cnt <= 2;
+                         cd_reading_active <= 0;
+                         cd_stop_sector_delivery <= 1;
++                        trace_stop_cause <= 16'h0024;
+                     end
+                     16'h2b: begin
+                         // Unknown purpose
+@@ -819,12 +839,14 @@
+                         13'h1FFF: begin  // 0x3FFE DBUF Data buffer register
+                             $display("CDIC Write Data Buffer Register %x %x", address[13:1], din);
+                             data_buffer_register <= din;
++                            trace_last_dbuf <= din;
+ 
+                             if (din[15]) execute_command <= 1;
+                             if (!din[14]) begin
+                                 // Reset everything related to CD reading.
+                                 cd_reading_active <= 0;
+                                 cd_stop_sector_delivery <= 1;
++                                trace_stop_cause <= 16'hdb14;
+ 
+                                 // TODO is this accurate?
+                                 data_target_buffer <= 0;
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -73,6 +73,7 @@
+     output cd_sector_tick,
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
++    output wire [127:0] cd_trace_stop_context,
+ 
+     input  cd_img_mount,
+     input  cd_img_mounted,
+@@ -82,6 +83,8 @@
+     output signed [15:0] audio_right,
+ 
+     output wire mpeg_ram_enabled,
++    output wire dvc_trace_play,
++    output wire [5:0] dvc_trace_events,
+     output fail_not_enough_words,
+     output fail_too_much_data,
+     input  config_disable_cpu_starve,
+@@ -344,6 +347,7 @@
+         .cd_sector_tick,
+         .cd_sector_delivered,
+         .cd_stop_sector_delivery,
++        .trace_stop_context(cd_trace_stop_context),
+         .audio_left(cdic_audio_left),
+         .audio_right(cdic_audio_right),
+         .sample_tick37,
+@@ -373,6 +377,8 @@
+     assign vmpeg_dma_req = 0;
+     assign vmpeg_dma_rdy = 0;
+     assign mpeg_ram_enabled = 0;
++    assign dvc_trace_play = 0;
++    assign dvc_trace_events = 0;
+     assign mpeg_dsp_volume = '0;
+     assign mpeg_audio_left = 0;
+     assign mpeg_audio_right = 0;
+@@ -402,6 +408,7 @@
+         .debug_disable_vcd_clock,
+         .debug_activate_vcd_filter,
+         .mpeg_ram_enabled(mpeg_ram_enabled),
++        .trace_play(dvc_trace_play), .trace_events(dvc_trace_events),
+         .hsync(HSync),
+         .vsync(VSync),
+         .hblank(HBlank),
+--- a/fpga/core/cdi_pocket_disc.sv
++++ b/fpga/core/cdi_pocket_disc.sv
+@@ -37,6 +37,8 @@
+     output wire        disc_region_valid,
+     output reg  [15:0] cd_data = 0,
+     output reg         cd_data_valid = 0,
++    output wire        trace_cache_miss,
++    output wire        trace_read_error,
+     output reg         delivered = 0
+ );
+     localparam [15:0] SLOT = 2;
+@@ -411,6 +413,11 @@
+     wire media_pending = media_changed != seen_media;
+     assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
+     reg streaming = 0, frame_toc = 0, frame_packed = 0;
++    assign trace_cache_miss = sector_tick && !streaming && reading && !seek && !stop &&
++                              !media_pending && !preparing && mounted && !toc &&
++                              in_track && !current_hit;
++    assign trace_read_error = filling && response_core == request &&
++                              !response_ok && !discard_fill && !media_pending && !preparing;
+     reg [10:0] frame_word = 0;
+     reg [5:0] word_clock = 0;
+     reg [8:0] toc_frame = 0;
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -275,6 +275,8 @@
+     wire [31:0] cd_seek_lba;
+     wire [15:0] cd_data;
+     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
++    wire trace_cache_miss, trace_read_error;
++    wire [127:0] cd_trace_stop_context, trace_stop_context;
+     wire cd_stop_sector_delivery, cd_img_mount, cd_img_mounted, cd_audio_disc;
+     cdi_pocket_disc disc (
+         .host_clk, .host_ready(host_reset_n),
+@@ -286,7 +288,8 @@
+         .clk(clk30), .run, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
+         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
+         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
+-        .disc_prefers_ntsc, .disc_region_valid, .delivered(cd_sector_delivered)
++        .disc_prefers_ntsc, .disc_region_valid, .delivered(cd_sector_delivered),
++        .trace_cache_miss, .trace_read_error
+     );
+ 
+     generate if (SDRAM_TEST) begin : ram_test
+@@ -398,10 +401,12 @@
+         .cd_seek_lba(cd_seek_lba), .cd_seek_lba_valid(cd_seek_lba_valid),
+         .cd_data, .cd_data_valid,
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
++        .cd_trace_stop_context,
+         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
+         .audio_left(audio_left), .audio_right(audio_right),
+         .fail_not_enough_words(), .fail_too_much_data(),
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
++        .dvc_trace_play, .dvc_trace_events,
+         .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+     end endgenerate
+@@ -409,15 +414,28 @@
+     assign video_rgb_clock = clk30;
+     assign video_rgb_clock_90 = clk30_phase;
+     wire dvc_initialized;
+-    wire [23:0] rendered_rgb;
+-    reg [5:0] line_pixel = 0;
+-    always @(posedge clk30) begin
+-        if (!video_de) line_pixel <= 0;
+-        else if (line_pixel != 63) line_pixel <= line_pixel + 1'b1;
+-    end
+-    // A thin status stripe shows that the DVC driver configured VMPEG registers.
+-    assign video_rgb = run && video_de && line_pixel < 4 ?
+-                       (dvc_initialized ? 24'h20d030 : 24'hd09020) : rendered_rgb;
++    wire [23:0] rendered_rgb, trace_rgb;
++    wire dvc_trace_play, trace_armed, trace_overlay;
++    wire [5:0] dvc_trace_events;
++    wire [9:0] trace_seen;
++    wire [159:0] trace_times;
++    reg trace_play_previous = 0;
++    always @(posedge clk30)
++        trace_play_previous <= run && dvc_trace_play;
++
++    cdi_dvc_trace trace_recorder (
++        .clk(clk30), .reset(!run || cd_img_mount), .play(dvc_trace_play),
++        .events({trace_play_previous && !dvc_trace_play, cd_stop_sector_delivery,
++                 dvc_trace_events[5:1], trace_read_error, trace_cache_miss, dvc_trace_events[0]}),
++        .cdic_context(cd_trace_stop_context), .stop_context(trace_stop_context),
++        .armed(trace_armed), .seen(trace_seen), .times(trace_times)
++    );
++    cdi_dvc_trace_screen trace_output (
++        .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
++        .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
++        .overlay(trace_overlay), .overlay_rgb(trace_rgb)
++    );
++    assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;
+     wire [23:0] boot_rgb =
+         bios_error_code == 3'd1 ? 24'h2050D0 : // BIOS transfer
+         bios_error_code == 3'd2 ? 24'hC020A0 : // FIFO
+--- a/rtl/vmpeg.sv
++++ b/rtl/vmpeg.sv
+@@ -41,6 +41,8 @@
+ 
+     input debug_disable_vcd_clock,
+     input debug_activate_vcd_filter,
++    output wire trace_play,
++    output wire [5:0] trace_events,
+     output bit mpeg_ram_enabled  // Prohibits detection of MPEG RAM by the OS RAM crawler
+ );
+     wire access = cs && (uds || lds);
+@@ -196,6 +198,11 @@
+ 
+     wire fmv_event_program_end;
+     wire fma_event_program_end;
++    assign trace_play = fmv_playback_active;
++    assign trace_events = {fmv_event_last_picture_starts_display, fmv_event_sequence_end,
++                           fmv_event_program_end || fma_event_program_end,
++                           fmv_event_buffer_underflow, fma_event_underflow,
++                           fmv_event_picture_starts_display};
+ 
+     bit [3:0] fmv_stream_number;
+     bit [3:0] fma_stream_number;

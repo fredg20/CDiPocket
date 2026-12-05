@@ -1,0 +1,154 @@
+--- a/rtl/mpeg/fma/audio_firmware_memory.sv
++++ b/rtl/mpeg/fma/audio_firmware_memory.sv
+@@ -27,7 +27,7 @@
+     localparam RAM_DEPTH = 17000 >> 2;
+ 
+     // model the RAM with two dimensional packed array
+-    logic [BYTES-1:0][BYTE_WIDTH-1:0] ram[0:RAM_DEPTH-1];
++    logic [BYTES-1:0][BYTE_WIDTH-1:0] ram[0:RAM_DEPTH-1] /* synthesis ramstyle = "no_rw_check" */;
+ 
+     initial $readmemh("../rtl/mpeg/fma/firmware.mem", ram);
+ 
+--- a/rtl/mpeg/fmv/decoder_firmware_memory.sv
++++ b/rtl/mpeg/fmv/decoder_firmware_memory.sv
+@@ -27,7 +27,7 @@
+     localparam RAM_DEPTH = 11000 >> 2;
+ 
+     // model the RAM with two dimensional packed array
+-    logic [BYTES-1:0][BYTE_WIDTH-1:0] ram[0:RAM_DEPTH-1];
++    logic [BYTES-1:0][BYTE_WIDTH-1:0] ram[0:RAM_DEPTH-1] /* synthesis ramstyle = "no_rw_check" */;
+ 
+     initial $readmemh("../rtl/mpeg/fmv/firmware.mem", ram);
+ 
+--- a/rtl/mpeg/fmv/mpeg_video.sv
++++ b/rtl/mpeg/fmv/mpeg_video.sv
+@@ -393,8 +393,12 @@
+     wire [28:0] mpeg_stream_fifo_read_adr = mpeg_stream_bit_index[31:3];
+ 
+     wire [28:0] fifo_level /*verilator public_flat_rd*/ = mpeg_stream_fifo_write_adr - mpeg_stream_fifo_read_adr;
+ 
+-    wire fifo_underflow = mpeg_stream_fifo_write_adr_clk_mpeg < mpeg_stream_fifo_read_adr;
++    // The synchronized write pointer can lag the reader. A signed modular
++    // distance distinguishes that case from a genuinely full 64 KiB FIFO.
++    wire signed [28:0] fifo_level_clk_mpeg =
++        $signed(mpeg_stream_fifo_write_adr_clk_mpeg - mpeg_stream_fifo_read_adr);
++    wire fifo_underflow = fifo_level_clk_mpeg < 29'sd0;
+     bit [31:0] decoder_failing_address;
+     bit decoder_failing_address_set = 0;
+ 
+@@ -410,8 +414,7 @@
+         end
+     end
+ 
+-    wire [28:0] fifo_level_clk_mpeg = mpeg_stream_fifo_write_adr_clk_mpeg - mpeg_stream_fifo_read_adr;
+-    wire fifo_full_clk_mpeg = fifo_level_clk_mpeg > 29'd62000;
++    wire fifo_full_clk_mpeg = fifo_level_clk_mpeg > 29'sd62000;
+ 
+     bit has_sequence_header = 0;
+     bit hw_read_mem_ready = 0;
+@@ -602,7 +605,7 @@
+     );
+     /*verilator tracing_on*/
+ 
+-    wire [31:0] shared_out_1[3];
++    wire [31:0] shared_out_1;
+ 
+     macroblock_worker #(
+         .unit_index(0)
+@@ -617,46 +620,25 @@
+         .dmem_cmd_payload_mask_1,
+         .dmem_cmd_payload_write_1,
+ 
+-        .shared12_out_1(shared_out_1[0]),
++        .shared12_out_1(shared_out_1),
+ 
+         .ddrif(worker_2_ddr)
+     );
+ 
+-    macroblock_worker #(
+-        .unit_index(1)
+-    ) worker3 (
+-        .clk_mpeg,
+-        .reset_dsp_enabled_clk_mpeg,
+-
+-        .dmem_cmd_valid_1,
+-        .dmem_cmd_ready_1(dmem_cmd_ready_1),
+-        .dmem_cmd_payload_address_1,
+-        .dmem_cmd_payload_data_1,
+-        .dmem_cmd_payload_mask_1,
+-        .dmem_cmd_payload_write_1,
+-
+-        .shared12_out_1(shared_out_1[1]),
+-
+-        .ddrif(worker_3_ddr)
+-    );
+-
+-    macroblock_worker #(
+-        .unit_index(2)
+-    ) worker4 (
+-        .clk_mpeg,
+-        .reset_dsp_enabled_clk_mpeg,
+-
+-        .dmem_cmd_valid_1,
+-        .dmem_cmd_ready_1(dmem_cmd_ready_1),
+-        .dmem_cmd_payload_address_1,
+-        .dmem_cmd_payload_data_1,
+-        .dmem_cmd_payload_mask_1,
+-        .dmem_cmd_payload_write_1,
+-
+-        .shared12_out_1(shared_out_1[2]),
+-
+-        .ddrif(worker_4_ddr)
+-    );
++    assign worker_3_ddr.addr = '0;
++    assign worker_3_ddr.wdata = '0;
++    assign worker_3_ddr.read = '0;
++    assign worker_3_ddr.write = '0;
++    assign worker_3_ddr.burstcnt = '0;
++    assign worker_3_ddr.byteenable = '0;
++    assign worker_3_ddr.acquire = '0;
++    assign worker_4_ddr.addr = '0;
++    assign worker_4_ddr.wdata = '0;
++    assign worker_4_ddr.read = '0;
++    assign worker_4_ddr.write = '0;
++    assign worker_4_ddr.burstcnt = '0;
++    assign worker_4_ddr.byteenable = '0;
++    assign worker_4_ddr.acquire = '0;
+ 
+ 
+     /*verilator tracing_on*/
+@@ -744,7 +726,7 @@
+         if (dmem_cmd_valid_1_q && dmem_cmd_ready_1_q) begin
+             case (dmem_cmd_payload_address_1_q[31:28])
+                 4'd4: begin  // Shared SRAM region
+-                    dmem_rsp_payload_data_1 = shared_out_1[dmem_cmd_payload_address_1_q[25:24]];
++                    dmem_rsp_payload_data_1 = shared_out_1;
+                 end
+                 4'd1: begin
+                     // I/O Area
+--- a/sw/mpeg_video/main.c
++++ b/sw/mpeg_video/main.c
+@@ -158,10 +158,6 @@
+ 
+             worker_cnt = 0;
+             sync_to_worker();
+-            worker_cnt = 1;
+-            sync_to_worker();
+-            worker_cnt = 2;
+-            sync_to_worker();
+ 
+             DEBUG_STATE = 28;
+ 
+--- a/sw/mpeg_video/pl_mpeg.h
++++ b/sw/mpeg_video/pl_mpeg.h
+@@ -1819,10 +1819,6 @@
+ void plm_video_decode_macroblock(plm_video_t *self) {
+     DEBUG_STATE = 14;
+ 
+-    worker_cnt++;
+-    if (worker_cnt >= 3)
+-        worker_cnt = 0;
+-
+     // Decode increment
+     int increment = 0;
+     int t = plm_dma_read_macroblock_address_increment(self->buffer);

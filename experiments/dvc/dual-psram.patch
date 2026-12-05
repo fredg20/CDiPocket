@@ -1,0 +1,147 @@
+--- a/fpga/core/core_top.v
++++ b/fpga/core/core_top.v
+@@ -274,18 +274,6 @@
+ assign cram0_ub_n = 1;
+ assign cram0_lb_n = 1;
+ `endif
+-
+-assign cram1_a = 'h0;
+-assign cram1_dq = {16{1'bZ}};
+-assign cram1_clk = 0;
+-assign cram1_adv_n = 1;
+-assign cram1_cre = 0;
+-assign cram1_ce0_n = 1;
+-assign cram1_ce1_n = 1;
+-assign cram1_oe_n = 1;
+-assign cram1_we_n = 1;
+-assign cram1_ub_n = 1;
+-assign cram1_lb_n = 1;
+ 
+ assign sram_a = 'h0;
+ assign sram_dq = {16{1'bZ}};
+@@ -517,7 +505,8 @@
+     .dram_a(dram_a), .dram_ba(dram_ba), .dram_dq(dram_dq), .dram_dqm(dram_dqm),
+     .dram_clk(dram_clk), .dram_cke(dram_cke), .dram_ras_n(dram_ras_n),
+     .dram_cas_n(dram_cas_n), .dram_we_n(dram_we_n),
+-    .cram0_a(cram0_a), .cram0_dq(cram0_dq), .cram0_wait(cram0_wait), .cram0_clk(cram0_clk), .cram0_adv_n(cram0_adv_n), .cram0_cre(cram0_cre), .cram0_ce0_n(cram0_ce0_n), .cram0_ce1_n(cram0_ce1_n), .cram0_oe_n(cram0_oe_n), .cram0_we_n(cram0_we_n), .cram0_ub_n(cram0_ub_n), .cram0_lb_n(cram0_lb_n)
++    .cram0_a(cram0_a), .cram0_dq(cram0_dq), .cram0_wait(cram0_wait), .cram0_clk(cram0_clk), .cram0_adv_n(cram0_adv_n), .cram0_cre(cram0_cre), .cram0_ce0_n(cram0_ce0_n), .cram0_ce1_n(cram0_ce1_n), .cram0_oe_n(cram0_oe_n), .cram0_we_n(cram0_we_n), .cram0_ub_n(cram0_ub_n), .cram0_lb_n(cram0_lb_n),
++    .cram1_a(cram1_a), .cram1_dq(cram1_dq), .cram1_wait(cram1_wait), .cram1_clk(cram1_clk), .cram1_adv_n(cram1_adv_n), .cram1_cre(cram1_cre), .cram1_ce0_n(cram1_ce0_n), .cram1_ce1_n(cram1_ce1_n), .cram1_oe_n(cram1_oe_n), .cram1_we_n(cram1_we_n), .cram1_ub_n(cram1_ub_n), .cram1_lb_n(cram1_lb_n)
+ );
+ 
+ endmodule
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -74,7 +74,19 @@
+     output  wire            cram0_oe_n,
+     output  wire            cram0_we_n,
+     output  wire            cram0_ub_n,
+-    output  wire            cram0_lb_n
++    output  wire            cram0_lb_n,
++    output  wire    [21:16] cram1_a,
++    inout   wire    [15:0]  cram1_dq,
++    input   wire            cram1_wait,
++    output  wire            cram1_clk,
++    output  wire            cram1_adv_n,
++    output  wire            cram1_cre,
++    output  wire            cram1_ce0_n,
++    output  wire            cram1_ce1_n,
++    output  wire            cram1_oe_n,
++    output  wire            cram1_we_n,
++    output  wire            cram1_ub_n,
++    output  wire            cram1_lb_n
+ );
+     localparam SDRAM_TEST = PROBE_ONLY == 2;
+     localparam DVC_ROM_TEST = PROBE_ONLY == 3;
+@@ -359,23 +371,33 @@
+ 
+     ddr_if frame_ddr();
+     wire [22:0] psram_addr;
+-    wire psram_read, psram_write, psram_busy, psram_valid;
+-    wire [15:0] psram_data, psram_read_data;
+-    wire [1:0] psram_byte_enable;
+-    cdi_dvc_psram frame_memory (
++    wire [1:0] psram_read, psram_write, psram_busy, psram_valid;
++    wire [1:0] psram_read_count = {1'b0, psram_read[0]} + {1'b0, psram_read[1]};
++    wire [1:0] psram_write_count = {1'b0, psram_write[0]} + {1'b0, psram_write[1]};
++    wire [31:0] psram_data, psram_read_data;
++    wire [3:0] psram_byte_enable;
++    cdi_dvc_psram #(.PORTS(2)) frame_memory (
+         .clk(clk_mpeg), .addr(frame_ddr.addr[20:0]), .read(frame_ddr.read),
+         .write(frame_ddr.write), .burst_count(frame_ddr.burstcnt), .write_data(frame_ddr.wdata),
+         .byte_enable(frame_ddr.byteenable), .busy(frame_ddr.busy), .read_data(frame_ddr.rdata),
+         .read_valid(frame_ddr.rdata_ready), .psram_addr, .psram_read, .psram_write, .psram_data,
+         .psram_byte_enable, .psram_busy, .psram_valid, .psram_read_data
+     );
+-    psram #(.CLOCK_SPEED(60.0)) cram (
++    psram #(.CLOCK_SPEED(60.0)) cram0 (
+         .clk(clk_mpeg), .bank_sel(psram_addr[22]), .addr(psram_addr[21:0]),
+-        .write_en(psram_write), .data_in(psram_data),
++        .write_en(psram_write[0]), .data_in(psram_data[0 +: 16]),
+         .write_high_byte(psram_byte_enable[1]), .write_low_byte(psram_byte_enable[0]),
+-        .read_en(psram_read), .read_avail(psram_valid), .data_out(psram_read_data),
+-        .busy(psram_busy),
++        .read_en(psram_read[0]), .read_avail(psram_valid[0]), .data_out(psram_read_data[0 +: 16]),
++        .busy(psram_busy[0]),
+         .cram_a(cram0_a), .cram_dq(cram0_dq), .cram_wait(cram0_wait), .cram_clk(cram0_clk), .cram_adv_n(cram0_adv_n), .cram_cre(cram0_cre), .cram_ce0_n(cram0_ce0_n), .cram_ce1_n(cram0_ce1_n), .cram_oe_n(cram0_oe_n), .cram_we_n(cram0_we_n), .cram_ub_n(cram0_ub_n), .cram_lb_n(cram0_lb_n)
++    );
++    psram #(.CLOCK_SPEED(60.0)) cram1 (
++        .clk(clk_mpeg), .bank_sel(psram_addr[22]), .addr(psram_addr[21:0]),
++        .write_en(psram_write[1]), .data_in(psram_data[16 +: 16]),
++        .write_high_byte(psram_byte_enable[3]), .write_low_byte(psram_byte_enable[2]),
++        .read_en(psram_read[1]), .read_avail(psram_valid[1]), .data_out(psram_read_data[16 +: 16]),
++        .busy(psram_busy[1]),
++        .cram_a(cram1_a), .cram_dq(cram1_dq), .cram_wait(cram1_wait), .cram_clk(cram1_clk), .cram_adv_n(cram1_adv_n), .cram_cre(cram1_cre), .cram_ce0_n(cram1_ce0_n), .cram_ce1_n(cram1_ce1_n), .cram_oe_n(cram1_oe_n), .cram_we_n(cram1_we_n), .cram_ub_n(cram1_ub_n), .cram_lb_n(cram1_lb_n)
+     );
+     bytestream pad_tx(), slave_tx_unused(), aux_tx_unused(), aux_rx_unused();
+     assign aux_rx_unused.write = 0;
+@@ -420,7 +442,7 @@
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+         .dvc_trace_play, .dvc_trace_events,
+         .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample, .trace_video_ready,
+-        .trace_psram_activity({psram_write, psram_read, psram_busy, frame_ddr.busy}),
++        .trace_psram_activity({psram_write_count, psram_read_count, |psram_busy, frame_ddr.busy}),
+         .trace_profile_valid, .trace_profile_values,
+         .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -96,7 +96,7 @@
+     output wire dvc_trace_play,
+     output wire [5:0] dvc_trace_events,
+     input trace_capture_decoder,
+-    input [3:0] trace_psram_activity,
++    input [5:0] trace_psram_activity,
+     output wire trace_profile_valid,
+     output wire [159:0] trace_profile_values,
+     output wire trace_decoder_valid,
+--- a/rtl/vmpeg.sv
++++ b/rtl/vmpeg.sv
+@@ -44,7 +44,7 @@
+     output wire trace_play,
+     output wire [5:0] trace_events,
+     input trace_capture_decoder,
+-    input [3:0] trace_psram_activity,
++    input [5:0] trace_psram_activity,
+     output wire trace_profile_valid,
+     output wire [159:0] trace_profile_values,
+     output wire trace_decoder_valid,
+--- a/rtl/mpeg/fmv/mpeg_video.sv
++++ b/rtl/mpeg/fmv/mpeg_video.sv
+@@ -18,7 +18,7 @@
+     input        data_strobe,
+     output       fifo_full,
+     input        trace_capture_decoder,
+-    input  [3:0] trace_psram_activity,
++    input  [5:0] trace_psram_activity,
+     output reg   trace_profile_valid = 0,
+     output reg [159:0] trace_profile_values = 0,
+     output reg   trace_decoder_valid = 0,
+@@ -700,7 +700,7 @@
+         .fifo_full(fifo_full_clk_mpeg), .capture(decoder_capture_mpeg),
+         .worker_state(trace_worker_state), .worker_read(trace_worker_read), .worker_write(trace_worker_write),
+         .bridge_busy(trace_psram_activity[0]), .psram_busy(trace_psram_activity[1]),
+-        .psram_read(trace_psram_activity[2]), .psram_write(trace_psram_activity[3]),
++        .psram_read(trace_psram_activity[3:2]), .psram_write(trace_psram_activity[5:4]),
+         .frame_committed(just_decoded_commit), .captured(profile_captured_mpeg), .result(profile_values_mpeg)
+     );
+     always @(posedge clk30) begin

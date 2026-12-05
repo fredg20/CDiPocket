@@ -1,0 +1,40 @@
+# Fichiers de travail locaux et dépôt CD-i MiSTer de référence
+.cdi*/
+.quartus*/
+backups/
+CD[Ii]_MiSTer/
+/TODO.md
+
+# Archives et empreintes générées pour les releases
+/dist/*.zip
+/dist/SHA256SUMS.txt
+
+# ROM, sauvegardes et images de disque de la Pocket
+/Assets/
+/Saves/
+/*.bin
+/*.cue
+*.[rR][oO][mM]
+*.[sS][aA][vV]
+*.cdip
+*.chd
+*.iso
+
+# Fichiers générés par Quartus
+/output/
+/src/fpga/db/
+/src/fpga/incremental_db/
+/src/fpga/greybox_tmp/
+/src/fpga/output_*/
+*.jdi
+*.rbf
+*.rbf_r
+*.sof
+
+# Simulations et caches Python
+obj_dir/
+*.vcd
+*.fst
+*.vvp
+__pycache__/
+*.py[cod]

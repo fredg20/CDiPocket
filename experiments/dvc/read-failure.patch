@@ -1,0 +1,130 @@
+--- a/fpga/cdi/cdic.sv
++++ b/fpga/cdi/cdic.sv
+@@ -39,6 +39,7 @@
+     output cd_stop_sector_delivery,
+     input wire [31:0] trace_cpu_pc,
+     output wire [159:0] trace_stop_context,
++    output reg trace_sector_accepted = 0,
+ 
+     // Audio out
+     output signed [15:0] audio_left,
+@@ -365,6 +366,7 @@
+         cd_seek_lba_valid <= 0;
+         cd_stop_sector_delivery <= 0;
+         trace_stop_cause <= 0;
++        trace_sector_accepted <= 0;
+ 
+         audio_start_playback <= 0;
+         audio_stop_playback <= 0;
+@@ -587,6 +589,7 @@
+                 // This is not the case here as the CD emulator should be
+                 // faster, so we wait until the next sector tick until evaluating it.
+                 if (use_sector_data && sector_word_index != 0) begin
++                    trace_sector_accepted <= 1;
+                     trace_sector_ms <= header_timecode1;
+                     trace_sector_fmode <= {header_timecode2[15:8], header_submode};
+                     assert (sector_word_index == kWordsPerSector);
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -74,6 +74,7 @@
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
+     output wire [159:0] cd_trace_stop_context,
++    output wire cd_trace_sector_accepted,
+     output wire [31:0] cd_trace_driver_pc,
+     output wire [31:0] cd_trace_driver_d0, cd_trace_driver_d4,
+     output wire cd_trace_driver_read,
+@@ -367,6 +368,7 @@
+         .cd_sector_delivered,
+         .cd_stop_sector_delivery,
+         .trace_cpu_pc(debug_exec_pc), .trace_stop_context(cd_trace_stop_context),
++        .trace_sector_accepted(cd_trace_sector_accepted),
+         .audio_left(cdic_audio_left),
+         .audio_right(cdic_audio_right),
+         .sample_tick37,
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -288,7 +288,8 @@
+     wire [15:0] cd_data;
+     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
+     wire trace_cache_miss, trace_read_error;
+-    wire [159:0] cd_trace_stop_context, trace_stop_context;
++    wire [159:0] cd_trace_stop_context;
++    wire cd_trace_sector_accepted;
+     wire [31:0] cd_trace_driver_pc, cd_trace_driver_d0, cd_trace_driver_d4;
+     wire cd_trace_driver_read;
+     wire [15:0] cd_trace_driver_data;
+@@ -430,7 +431,7 @@
+         .cd_seek_lba(cd_seek_lba), .cd_seek_lba_valid(cd_seek_lba_valid),
+         .cd_data, .cd_data_valid,
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
+-        .cd_trace_stop_context, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
++        .cd_trace_stop_context, .cd_trace_sector_accepted, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
+         .cd_trace_driver_d0, .cd_trace_driver_d4,
+         .cd_trace_driver_byte_read, .cd_trace_driver_byte, .cd_trace_driver_write,
+         .cd_trace_driver_address, .cd_trace_driver_write_data, .cd_trace_driver_control_write,
+@@ -450,49 +451,32 @@
+     assign video_rgb_clock_90 = clk30_phase;
+     wire dvc_initialized;
+     wire [23:0] rendered_rgb, trace_rgb;
+-    wire dvc_trace_play, trace_armed, trace_overlay;
++    wire dvc_trace_play, trace_overlay;
+     wire [5:0] dvc_trace_events;
+     wire trace_decoder_valid, trace_video_ready;
+     wire trace_profile_valid;
+     wire [159:0] trace_profile_values;
+-    wire [5:0] resume_valid;
+-    wire [95:0] resume_values;
+-    wire [1:0] timestamp_valid;
+-    wire [159:0] timestamp_values;
+     wire [95:0] trace_decoder_sample;
+     reg trace_capture_decoder = 0;
+     always @(posedge clk30)
+         trace_capture_decoder <= run && cd_trace_driver_write &&
+                                  cd_trace_driver_pc == 32'h0042a60c &&
+                                  cd_trace_driver_write_data == 16'h00f4;
+-    wire [9:0] trace_seen;
+-    wire [159:0] trace_times;
+-    reg trace_play_previous = 0;
+-    always @(posedge clk30)
+-        trace_play_previous <= run && dvc_trace_play;
+-
+-    cdi_dvc_trace trace_recorder (
+-        .clk(clk30), .reset(!run || cd_img_mount), .play(dvc_trace_play),
+-        .events({trace_play_previous && !dvc_trace_play, cd_stop_sector_delivery,
+-                 dvc_trace_events[5:1], trace_read_error, trace_cache_miss, dvc_trace_events[0]}),
+-        .cdic_context(cd_trace_stop_context), .stop_context(trace_stop_context),
+-        .driver_pc(cd_trace_driver_pc), .driver_read(cd_trace_driver_read), .driver_data(cd_trace_driver_data),
+-        .driver_byte_read(cd_trace_driver_byte_read), .driver_byte(cd_trace_driver_byte),
+-        .driver_write(cd_trace_driver_write), .driver_address(cd_trace_driver_address),
+-        .driver_write_data(cd_trace_driver_write_data), .driver_control_write(cd_trace_driver_control_write),
++    cdi_dvc_read_failure_trace read_failure (
++        .clk(clk30), .reset(!run || cd_img_mount), .seek(cd_seek_lba_valid),
++        .sector_accepted(cd_trace_sector_accepted), .seek_lba(cd_seek_lba),
++        .read_command(cd_trace_stop_context[63:48]), .sector_time(cd_trace_stop_context[127:96]),
++        .pc(cd_trace_driver_pc), .status_read(cd_trace_driver_read), .status_write(cd_trace_driver_write),
++        .status_address(cd_trace_driver_address), .status_in(cd_trace_driver_data),
++        .status_out(cd_trace_driver_write_data), .seen(trace_driver_seen), .values(trace_driver_values)
++    );
++    cdi_dvc_trace_screen #(.READ_FAILURE_TRACE(1)) trace_output (
++        .clk(clk30), .de(video_de), .vs(video_vs), .armed(|trace_driver_seen),
++        .seen(10'd0), .times(160'd0), .stop_context(160'd0),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+-        .video_ready(trace_video_ready), .resume_valid, .resume_values,
+-        .driver_d0(cd_trace_driver_d0), .driver_d4(cd_trace_driver_d4),
+-        .timestamp_valid, .timestamp_values,
+-        .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+-    );
+-    cdi_dvc_trace_screen #(.EVENTS_ONLY(1)) trace_output (
+-        .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+-        .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
+-        .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+-        .decoder_valid(trace_decoder_valid), .decoder_sample(trace_decoder_sample),
+-        .resume_valid, .resume_values, .timestamp_valid, .timestamp_values,
+-        .profile_valid(trace_profile_valid), .profile_values(trace_profile_values),
++        .decoder_valid(1'b0), .decoder_sample(96'd0), .resume_valid(6'd0), .resume_values(96'd0),
++        .timestamp_valid(2'd0), .timestamp_values(160'd0),
++        .profile_valid(1'b0), .profile_values(160'd0),
+         .overlay(trace_overlay), .overlay_rgb(trace_rgb)
+     );
+     assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;

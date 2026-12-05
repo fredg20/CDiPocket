@@ -1,0 +1,159 @@
+--- a/rtl/mpeg/fmv/macroblock_worker.sv
++++ b/rtl/mpeg/fmv/macroblock_worker.sv
+@@ -10,6 +10,8 @@
+     input dmem_cmd_payload_write_1,
+ 
+     output [31:0] shared12_out_1,
++    output wire [7:0] trace_worker_state,
++    output wire trace_worker_read, trace_worker_write,
+ 
+     ddr_if.to_host ddrif
+ );
+@@ -115,6 +117,9 @@
+     bit [2:0] cache_hit_adr_2;
+     wire [63:0] cache_2_out;
+     bit [1:0] data_burst_cnt_2;
++    assign trace_worker_state = soft_state2[7:0];
++    assign trace_worker_read = ddrif.acquire && (ddrif.read || data_burst_cnt_2 != 3);
++    assign trace_worker_write = ddrif.acquire && ddrif.write;
+     bit [23-3:0] cache_adr_2[8] = '{default: 8000};
+     bit [7:0] cache_entry_valid_2;
+     bit [2:0] cache_write_adr_2 = 0;
+--- a/rtl/mpeg/fmv/mpeg_video.sv
++++ b/rtl/mpeg/fmv/mpeg_video.sv
+@@ -18,6 +18,9 @@
+     input        data_strobe,
+     output       fifo_full,
+     input        trace_capture_decoder,
++    input  [3:0] trace_psram_activity,
++    output reg   trace_profile_valid = 0,
++    output reg [159:0] trace_profile_values = 0,
+     output reg   trace_decoder_valid = 0,
+     output reg [95:0] trace_decoder_sample = 0,
+ 
+@@ -609,6 +612,8 @@
+     /*verilator tracing_on*/
+ 
+     wire [31:0] shared_out_1;
++    wire [7:0] trace_worker_state;
++    wire trace_worker_read, trace_worker_write;
+ 
+     macroblock_worker #(
+         .unit_index(0)
+@@ -624,6 +629,7 @@
+         .dmem_cmd_payload_write_1,
+ 
+         .shared12_out_1(shared_out_1),
++        .trace_worker_state, .trace_worker_read, .trace_worker_write,
+ 
+         .ddrif(worker_2_ddr)
+     );
+@@ -684,6 +690,24 @@
+         else if (decoder_sample_clk30) begin
+             trace_decoder_sample <= decoder_sample_mpeg;
+             trace_decoder_valid <= 1;
++        end
++    end
++
++    wire profile_captured_mpeg;
++    wire [159:0] profile_values_mpeg;
++    cdi_dvc_worker_profile worker_profile (
++        .clk(clk_mpeg), .reset(reset_dsp_enabled_clk_mpeg), .play(playback_active_clkddr),
++        .fifo_full(fifo_full_clk_mpeg), .capture(decoder_capture_mpeg),
++        .worker_state(trace_worker_state), .worker_read(trace_worker_read), .worker_write(trace_worker_write),
++        .bridge_busy(trace_psram_activity[0]), .psram_busy(trace_psram_activity[1]),
++        .psram_read(trace_psram_activity[2]), .psram_write(trace_psram_activity[3]),
++        .frame_committed(just_decoded_commit), .captured(profile_captured_mpeg), .result(profile_values_mpeg)
++    );
++    always @(posedge clk30) begin
++        if (reset) trace_profile_valid <= 0;
++        else if (decoder_sample_clk30) begin
++            trace_profile_valid <= profile_captured_mpeg;
++            trace_profile_values <= profile_values_mpeg;
+         end
+     end
+ 
+--- a/rtl/vmpeg.sv
++++ b/rtl/vmpeg.sv
+@@ -44,6 +44,9 @@
+     output wire trace_play,
+     output wire [5:0] trace_events,
+     input trace_capture_decoder,
++    input [3:0] trace_psram_activity,
++    output wire trace_profile_valid,
++    output wire [159:0] trace_profile_values,
+     output wire trace_decoder_valid,
+     output wire [95:0] trace_decoder_sample,
+     output wire trace_video_ready,
+@@ -160,6 +163,7 @@
+         .data_strobe(fmv_data_valid && fmv_packet_body),
+         .fifo_full(fmv_fifo_full),
+         .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample,
++        .trace_psram_activity, .trace_profile_valid, .trace_profile_values,
+         .ddrif,
+         .vcd_pixel_clock(vcd_pixel_clock && !debug_disable_vcd_clock),
+         .debug_activate_vcd_filter,
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -96,6 +96,9 @@
+     output wire dvc_trace_play,
+     output wire [5:0] dvc_trace_events,
+     input trace_capture_decoder,
++    input [3:0] trace_psram_activity,
++    output wire trace_profile_valid,
++    output wire [159:0] trace_profile_values,
+     output wire trace_decoder_valid,
+     output wire [95:0] trace_decoder_sample,
+     output wire trace_video_ready,
+@@ -398,6 +401,8 @@
+     assign trace_decoder_valid = 0;
+     assign trace_decoder_sample = 0;
+     assign trace_video_ready = 0;
++    assign trace_profile_valid = 0;
++    assign trace_profile_values = 0;
+     assign mpeg_dsp_volume = '0;
+     assign mpeg_audio_left = 0;
+     assign mpeg_audio_right = 0;
+@@ -429,6 +434,7 @@
+         .mpeg_ram_enabled(mpeg_ram_enabled),
+         .trace_play(dvc_trace_play), .trace_events(dvc_trace_events),
+         .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample, .trace_video_ready,
++        .trace_psram_activity, .trace_profile_valid, .trace_profile_values,
+         .hsync(HSync),
+         .vsync(VSync),
+         .hblank(HBlank),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -420,6 +420,8 @@
+         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+         .dvc_trace_play, .dvc_trace_events,
+         .trace_capture_decoder, .trace_decoder_valid, .trace_decoder_sample, .trace_video_ready,
++        .trace_psram_activity({psram_write, psram_read, psram_busy, frame_ddr.busy}),
++        .trace_profile_valid, .trace_profile_values,
+         .config_disable_vmpeg(!dvc_ready), .mpeg_ram_enabled(dvc_initialized), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
+     );
+     end endgenerate
+@@ -431,6 +433,8 @@
+     wire dvc_trace_play, trace_armed, trace_overlay;
+     wire [5:0] dvc_trace_events;
+     wire trace_decoder_valid, trace_video_ready;
++    wire trace_profile_valid;
++    wire [159:0] trace_profile_values;
+     wire [5:0] resume_valid;
+     wire [95:0] resume_values;
+     wire [1:0] timestamp_valid;
+@@ -462,12 +466,13 @@
+         .timestamp_valid, .timestamp_values,
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );
+-    cdi_dvc_trace_screen #(.BUFFER_TRACE(1), .TIMESTAMP_TRACE(1)) trace_output (
++    cdi_dvc_trace_screen #(.BUFFER_TRACE(1), .PROFILE_TRACE(1)) trace_output (
+         .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+         .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .decoder_valid(trace_decoder_valid), .decoder_sample(trace_decoder_sample),
+         .resume_valid, .resume_values, .timestamp_valid, .timestamp_values,
++        .profile_valid(trace_profile_valid), .profile_values(trace_profile_values),
+         .overlay(trace_overlay), .overlay_rgb(trace_rgb)
+     );
+     assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;

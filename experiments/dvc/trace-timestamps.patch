@@ -1,0 +1,140 @@
+--- a/fpga/cdi/tg68k/TG68KdotC_Kernel.vhd
++++ b/fpga/cdi/tg68k/TG68KdotC_Kernel.vhd
+@@ -136,6 +136,7 @@
+ 		clr_berr					: out std_logic;
+ -- for debug
+ 		exec_pc_out : out std_logic_vector(31 downto 0);
++		debug_d0_out, debug_d4_out : out std_logic_vector(31 downto 0);
+ 		skipFetch				: out std_logic;
+ 		regin_out				: out std_logic_vector(31 downto 0);
+ 		CACR_out					: out std_logic_vector( 3 downto 0);
+@@ -438,6 +439,8 @@
+ -----------------------------------------------------------------------------
+    regin_out <= regin;
+    exec_pc_out <= exe_pc;
++   debug_d0_out <= regfile(0);
++   debug_d4_out <= regfile(4);
+ 
+ 
+ 	nWr <= '0' WHEN state="11" ELSE '1';
+--- a/fpga/cdi/tg68k/TG68K.vhd
++++ b/fpga/cdi/tg68k/TG68K.vhd
+@@ -88,6 +88,7 @@
+       nUDS, nLDS     : out std_logic;
+       nResetOut      : out std_logic;
+       exec_pc_out    : out std_logic_vector(31 downto 0);
++      debug_d0_out, debug_d4_out : out std_logic_vector(31 downto 0);
+       skipFetch      : out std_logic
+ --      longword       : out std_logic;
+ --      clr_berr       : out std_logic;
+@@ -169,6 +170,8 @@
+       nLDS => lds_in,            -- : out std_logic;
+       nResetOut => nResetOut,    -- : out std_logic;
+       exec_pc_out => open,
++      debug_d0_out => open,
++      debug_d4_out => open,
+       skipFetch => skipFetch     -- : out std_logic
+    );
+  
+--- a/fpga/cdi/tg68k/tg68dotc_verilog_wrapper.vhd
++++ b/fpga/cdi/tg68k/tg68dotc_verilog_wrapper.vhd
+@@ -18,6 +18,7 @@
+       nUDS, nLDS     : out std_logic;
+       nResetOut      : out std_logic;
+       exec_pc_out    : out std_logic_vector(31 downto 0);
++      debug_d0_out, debug_d4_out : out std_logic_vector(31 downto 0);
+       skipFetch      : out std_logic
+   );
+ end entity;
+@@ -44,6 +45,8 @@
+       nLDS => nLDS,
+       nResetOut => nResetOut,
+       exec_pc_out => exec_pc_out,
++      debug_d0_out => debug_d0_out,
++      debug_d4_out => debug_d4_out,
+       skipFetch => skipFetch
+     );
+ 
+--- a/fpga/cdi/scc68070.sv
++++ b/fpga/cdi/scc68070.sv
+@@ -45,6 +45,7 @@
+ 
+     // Debugging
+     output wire [31:0] debug_exec_pc,
++    output wire [31:0] debug_d0, debug_d4,
+     output wire debug_data_read,
+     output wire [15:0] debug_read_value,
+     output wire debug_byte_read,
+@@ -250,6 +251,7 @@
+         .nLDS(internal_LDSn),
+         .nResetOut(nResetOut),
+         .exec_pc_out(debug_exec_pc),
++        .debug_d0_out(debug_d0), .debug_d4_out(debug_d4),
+         .skipFetch(skipFetch)
+     );
+     /*verilator tracing_on*/
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -75,6 +75,7 @@
+     output cd_stop_sector_delivery,
+     output wire [159:0] cd_trace_stop_context,
+     output wire [31:0] cd_trace_driver_pc,
++    output wire [31:0] cd_trace_driver_d0, cd_trace_driver_d4,
+     output wire cd_trace_driver_read,
+     output wire [15:0] cd_trace_driver_data,
+     output wire cd_trace_driver_byte_read,
+@@ -496,6 +497,7 @@
+         .bypass_uart_rx(scc68070_bypass_serial_in),
+         .bypass_uart_rts(scc68070_rts),
+         .debug_uart_fake_space, .debug_exec_pc,
++        .debug_d0(cd_trace_driver_d0), .debug_d4(cd_trace_driver_d4),
+         .debug_data_read(cd_trace_driver_read), .debug_read_value(cd_trace_driver_data),
+         .debug_byte_read(cd_trace_driver_byte_read), .debug_byte_value(cd_trace_driver_byte),
+         .debug_word_write(cd_trace_driver_write), .debug_bus_address(cd_trace_driver_address),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -277,7 +277,7 @@
+     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
+     wire trace_cache_miss, trace_read_error;
+     wire [159:0] cd_trace_stop_context, trace_stop_context;
+-    wire [31:0] cd_trace_driver_pc;
++    wire [31:0] cd_trace_driver_pc, cd_trace_driver_d0, cd_trace_driver_d4;
+     wire cd_trace_driver_read;
+     wire [15:0] cd_trace_driver_data;
+     wire cd_trace_driver_byte_read, cd_trace_driver_write, cd_trace_driver_control_write;
+@@ -411,6 +411,7 @@
+         .cd_data, .cd_data_valid,
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
+         .cd_trace_stop_context, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
++        .cd_trace_driver_d0, .cd_trace_driver_d4,
+         .cd_trace_driver_byte_read, .cd_trace_driver_byte, .cd_trace_driver_write,
+         .cd_trace_driver_address, .cd_trace_driver_write_data, .cd_trace_driver_control_write,
+         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
+@@ -432,6 +433,8 @@
+     wire trace_decoder_valid, trace_video_ready;
+     wire [5:0] resume_valid;
+     wire [95:0] resume_values;
++    wire [1:0] timestamp_valid;
++    wire [159:0] timestamp_values;
+     wire [95:0] trace_decoder_sample;
+     reg trace_capture_decoder = 0;
+     always @(posedge clk30)
+@@ -455,14 +458,16 @@
+         .driver_write_data(cd_trace_driver_write_data), .driver_control_write(cd_trace_driver_control_write),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .video_ready(trace_video_ready), .resume_valid, .resume_values,
++        .driver_d0(cd_trace_driver_d0), .driver_d4(cd_trace_driver_d4),
++        .timestamp_valid, .timestamp_values,
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );
+-    cdi_dvc_trace_screen #(.BUFFER_TRACE(1), .RESUME_TRACE(1)) trace_output (
++    cdi_dvc_trace_screen #(.BUFFER_TRACE(1), .TIMESTAMP_TRACE(1)) trace_output (
+         .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+         .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
+         .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .decoder_valid(trace_decoder_valid), .decoder_sample(trace_decoder_sample),
+-        .resume_valid, .resume_values,
++        .resume_valid, .resume_values, .timestamp_valid, .timestamp_values,
+         .overlay(trace_overlay), .overlay_rgb(trace_rgb)
+     );
+     assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;

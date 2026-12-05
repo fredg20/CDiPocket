@@ -1,0 +1,86 @@
+--- a/fpga/cdi/scc68070.sv
++++ b/fpga/cdi/scc68070.sv
+@@ -45,6 +45,8 @@
+ 
+     // Debugging
+     output wire [31:0] debug_exec_pc,
++    output wire debug_data_read,
++    output wire [15:0] debug_read_value,
+     input debug_uart_fake_space  // fake permanent receival of spaces to force self test
+ );
+ 
+@@ -53,6 +55,8 @@
+     wire [1:0] busstate;
+     wire [2:0] fc;
+     wire [31:0] internal_addr;
++    assign debug_data_read = clkena_in && !skipFetch && busstate == 2'b10 && internal_lds && internal_uds;
++    assign debug_read_value = internal_data_in;
+ 
+     wire internal_LDSn;
+     wire internal_UDSn;
+--- a/fpga/cdi/cditop.sv
++++ b/fpga/cdi/cditop.sv
+@@ -74,6 +74,9 @@
+     input cd_sector_delivered,
+     output cd_stop_sector_delivery,
+     output wire [159:0] cd_trace_stop_context,
++    output wire [31:0] cd_trace_driver_pc,
++    output wire cd_trace_driver_read,
++    output wire [15:0] cd_trace_driver_data,
+ 
+     input  cd_img_mount,
+     input  cd_img_mounted,
+@@ -110,6 +113,7 @@
+     bit [15:0] data_in;
+     wire [15:0] cpu_data_out;
+     wire [31:0] debug_exec_pc;
++    assign cd_trace_driver_pc = debug_exec_pc;
+     wire [23:1] addr;
+     wire [23:0] addr_byte  /*verilator public_flat_rd*/ = {addr[23:1], 1'b0};
+ 
+@@ -478,6 +482,7 @@
+         .bypass_uart_rx(scc68070_bypass_serial_in),
+         .bypass_uart_rts(scc68070_rts),
+         .debug_uart_fake_space, .debug_exec_pc,
++        .debug_data_read(cd_trace_driver_read), .debug_read_value(cd_trace_driver_data),
+         .req1(cdic_dma_req),
+         .req2(vmpeg_dma_req),
+         .ack1(cdic_dma_ack),
+--- a/fpga/core/cdi_pocket_system.sv
++++ b/fpga/core/cdi_pocket_system.sv
+@@ -277,6 +277,11 @@
+     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
+     wire trace_cache_miss, trace_read_error;
+     wire [159:0] cd_trace_stop_context, trace_stop_context;
++    wire [31:0] cd_trace_driver_pc;
++    wire cd_trace_driver_read;
++    wire [15:0] cd_trace_driver_data;
++    wire [5:0] trace_driver_seen;
++    wire [95:0] trace_driver_values;
+     wire cd_stop_sector_delivery, cd_img_mount, cd_img_mounted, cd_audio_disc;
+     cdi_pocket_disc disc (
+         .host_clk, .host_ready(host_reset_n),
+@@ -401,7 +406,7 @@
+         .cd_seek_lba(cd_seek_lba), .cd_seek_lba_valid(cd_seek_lba_valid),
+         .cd_data, .cd_data_valid,
+         .cd_sector_tick, .cd_sector_delivered, .cd_stop_sector_delivery,
+-        .cd_trace_stop_context,
++        .cd_trace_stop_context, .cd_trace_driver_pc, .cd_trace_driver_read, .cd_trace_driver_data,
+         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
+         .audio_left(audio_left), .audio_right(audio_right),
+         .fail_not_enough_words(), .fail_too_much_data(),
+@@ -428,11 +433,14 @@
+         .events({trace_play_previous && !dvc_trace_play, cd_stop_sector_delivery,
+                  dvc_trace_events[5:1], trace_read_error, trace_cache_miss, dvc_trace_events[0]}),
+         .cdic_context(cd_trace_stop_context), .stop_context(trace_stop_context),
++        .driver_pc(cd_trace_driver_pc), .driver_read(cd_trace_driver_read), .driver_data(cd_trace_driver_data),
++        .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .armed(trace_armed), .seen(trace_seen), .times(trace_times)
+     );
+     cdi_dvc_trace_screen trace_output (
+         .clk(clk30), .de(video_de), .vs(video_vs), .armed(trace_armed),
+         .seen(trace_seen), .times(trace_times), .stop_context(trace_stop_context),
++        .driver_seen(trace_driver_seen), .driver_values(trace_driver_values),
+         .overlay(trace_overlay), .overlay_rgb(trace_rgb)
+     );
+     assign video_rgb = run && trace_overlay ? trace_rgb : rendered_rgb;

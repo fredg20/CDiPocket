@@ -1,0 +1,42 @@
+--- a/sw/mpeg_video/pl_mpeg.h
++++ b/sw/mpeg_video/pl_mpeg.h
+@@ -2028,6 +2028,20 @@
+         }                                                                                                    \
+     } while (FALSE)
+ 
++static inline void plm_mb_diagonal(const uint8_t *source, uint8_t *dest, int stride, int size, int interpolate) {
++    for (int y = 0; y < size; y++) {
++        int left = source[0] + source[stride];
++        for (int x = 0; x < size; x++) {
++            int right = source[x + 1] + source[stride + x + 1];
++            int prediction = (left + right + 2) >> 2;
++            dest[x] = interpolate ? (dest[x] + prediction + 1) >> 1 : prediction;
++            left = right;
++        }
++        source += stride;
++        dest += stride;
++    }
++}
++
+ void macroblock_worker(uint8_t *s, uint8_t *d, int odd_h, int odd_v, int interpolate, int dw, int di, int si,
+                        int block_size) {
+ #define PLM_MB_CASE(INTERPOLATE, ODD_H, ODD_V, OP)                                                           \
+@@ -2039,12 +2053,16 @@
+         PLM_MB_CASE(0, 0, 0, (s[si]));
+         PLM_MB_CASE(0, 0, 1, (s[si] + s[si + dw] + 1) >> 1);
+         PLM_MB_CASE(0, 1, 0, (s[si] + s[si + 1] + 1) >> 1);
+-        PLM_MB_CASE(0, 1, 1, (s[si] + s[si + 1] + s[si + dw] + s[si + dw + 1] + 2) >> 2);
++        case 3:
++            plm_mb_diagonal(s + si, d + di, dw, block_size, 0);
++            break;
+ 
+         PLM_MB_CASE(1, 0, 0, (d[di] + (s[si]) + 1) >> 1);
+         PLM_MB_CASE(1, 0, 1, (d[di] + ((s[si] + s[si + dw] + 1) >> 1) + 1) >> 1);
+         PLM_MB_CASE(1, 1, 0, (d[di] + ((s[si] + s[si + 1] + 1) >> 1) + 1) >> 1);
+-        PLM_MB_CASE(1, 1, 1, (d[di] + ((s[si] + s[si + 1] + s[si + dw] + s[si + dw + 1] + 2) >> 2) + 1) >> 1);
++        case 7:
++            plm_mb_diagonal(s + si, d + di, dw, block_size, 1);
++            break;
+     }
+ 
+ #undef PLM_MB_CASE
