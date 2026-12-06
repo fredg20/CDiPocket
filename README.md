@@ -1,14 +1,14 @@
 # Philips CDi pour Analogue Pocket
 
-Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **0.5.1** intègre la cartouche vidéo numérique (DVC) au cœur principal et permet de réassigner les trois actions CD-i. [Releases GitHub](https://github.com/fredg20/CDiPocket/releases)
+Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **0.5.2** corrige les coupures de lecture MPEG audio sur la cartouche vidéo numérique (DVC). [Releases GitHub](https://github.com/fredg20/CDiPocket/releases)
 
 ## Installation
 
 1. Utiliser une Analogue Pocket équipée d’openFPGA **2.3 ou plus récent**.
-2. Extraire `CDiPocket-0.5.1.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et la plateforme apparaît sous **Philips CDi**.
+2. Extraire `CDiPocket-0.5.2.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et la plateforme apparaît sous **Philips CDi**.
 3. Placer ses images de disques dans `Assets/cdi/common/`. Dans openFPGA, lancer **Philips CDi**, attendre le menu Philips, puis choisir le disque dans **Core Settings → CD-i Disc**.
 
-Le paquet 0.5.1 place les trois firmwares dans `Assets/cdi/common/`. Pour une installation manuelle, utiliser les noms et tailles suivants.
+Le paquet 0.5.2 place les trois firmwares dans `Assets/cdi/common/`. Pour une installation manuelle, utiliser les noms et tailles suivants.
 
 | Fichier | Taille | Rôle |
 | --- | ---: | --- |
@@ -38,9 +38,9 @@ python tools/cue_to_cdip.py "Mon disque.cue"
 - **Video region** propose **Auto**, **PAL (50 Hz)** et **NTSC (60 Hz)**. En Auto, le cœur déduit la région du nom du disque et choisit PAL si le nom est ambigu. Le lecteur redémarre lors d’un changement de région.
 - **Reset core** redémarre le lecteur en gardant le disque monté. Pour écrire la NVRAM sur la carte, enregistrer dans le jeu puis choisir **Quit** dans le menu Pocket.
 
-## État de la version 0.5.1
+## État de la version 0.5.2
 
-Sur Pocket, *Space Ace* a franchi le passage en partie qui provoquait l’erreur « Your disc may be dirty ». Le changement de région avec redémarrage et la réassignation des boutons ont aussi été vérifiés. Les mires DVC complètes, les disques audio et la reprise d’une sauvegarde après relance restent à valider. La prise en charge native des CHD et des CUE multipistes reste à faire.
+Sur Pocket, les mires DVC NTSC et PAL atteignent leur fin normale avec image et son continus sur le cœur principal. L’essai PAL a aussi été confirmé après un démarrage à froid. Plusieurs scènes de *Space Ace*, dont un nouvel essai après un échec, ont été vérifiées avec le correctif sur le prototype 0.3.15. La lecture de CD audio et la reprise d’une sauvegarde après relance restent à valider. La prise en charge native des CHD et des CUE multipistes reste à faire.
 
 ## Compilation
 
@@ -53,7 +53,7 @@ Pop-Location
 python experiments/dvc/package.py src dist/CDiPocket-0.5.2-local.zip --main
 ```
 
-Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.1-sources.zip` de la release contient les firmwares MPEG sous forme de sources et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).
+Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.2-sources.zip` de la release contient les sources des firmwares MPEG et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).
 
 ## Crédits et licences
 
