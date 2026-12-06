@@ -1,7 +1,7 @@
 set_global_assignment -name SEARCH_PATH [file join $::quartus(qip_path) .]
 
 foreach source {
-    audiodecoder.sv audiofifo.sv audioplayer.sv cdic_clock_gen.sv cdic.sv cditop.sv
+    audiodecoder.sv audiofifo.sv audioplayer.sv cdi_dvc_audio_prefetch.sv cdic_clock_gen.sv cdic.sv cditop.sv
     clut_rle.sv delta_yuv_decoder.sv display_file_reader.sv dual_ad7528.sv
     flag_cross_domain.sv ica_dca_ctrl.sv mcd212.sv mk48t08b.sv pointing_device.sv
     resetdelay.sv scc68070.sv servo_hle.sv signal_cross_domain.sv u3090mg.sv

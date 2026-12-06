@@ -50,7 +50,7 @@ Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utili
 Push-Location src/fpga
 quartus_sh --flow compile ap_core
 Pop-Location
-python experiments/dvc/package.py src dist/CDiPocket-0.5.1-local.zip --main
+python experiments/dvc/package.py src dist/CDiPocket-0.5.2-local.zip --main
 ```
 
 Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.1-sources.zip` de la release contient les firmwares MPEG sous forme de sources et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).

@@ -135,6 +135,9 @@ entity TG68KdotC_Kernel is
 		FC							: out std_logic_vector(2 downto 0);
 		clr_berr					: out std_logic;
 -- for debug
+        audio_scr_prefetch : in std_logic := '0';
+        exec_pc_out : out std_logic_vector(31 downto 0);
+        debug_d0_out : out std_logic_vector(31 downto 0);
 		skipFetch				: out std_logic;
 		regin_out				: out std_logic_vector(31 downto 0);
 		CACR_out					: out std_logic_vector( 3 downto 0);
@@ -436,6 +439,8 @@ ALU: TG68K_ALU
 -- Bus control
 -----------------------------------------------------------------------------
    regin_out <= regin;
+   exec_pc_out <= exe_pc;
+   debug_d0_out <= regfile(0);
 
 
 	nWr <= '0' WHEN state="11" ELSE '1';
@@ -4081,7 +4086,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 -----------------------------------------------------------------------------
 -- Conditions
 -----------------------------------------------------------------------------
-PROCESS (exe_opcode, Flags)
+PROCESS (exe_opcode, Flags, exe_pc, audio_scr_prefetch)
 	BEGIN
 		CASE exe_opcode(11 downto 8) IS
 			WHEN X"0" => exe_condition <= '1';
@@ -4099,7 +4104,13 @@ PROCESS (exe_opcode, Flags)
 			WHEN X"c" => exe_condition <= (Flags(3) AND Flags(1)) OR (NOT Flags(3) AND NOT Flags(1));
 			WHEN X"d" => exe_condition <= (Flags(3) AND NOT Flags(1)) OR (NOT Flags(3) AND Flags(1));
 			WHEN X"e" => exe_condition <= (Flags(3) AND Flags(1) AND NOT Flags(2)) OR (NOT Flags(3) AND NOT Flags(1) AND NOT Flags(2));
-			WHEN X"f" => exe_condition <= (Flags(3) AND NOT Flags(1)) OR (NOT Flags(3) AND Flags(1)) OR Flags(2);
+			WHEN X"f" =>
+				-- Philips madriv SCR check before queuing an MPEG audio packet.
+				IF audio_scr_prefetch = '1' AND exe_pc = X"00E50836" AND exe_opcode = X"6F00" THEN
+					exe_condition <= '1';
+				ELSE
+					exe_condition <= (Flags(3) AND NOT Flags(1)) OR (NOT Flags(3) AND Flags(1)) OR Flags(2);
+				END IF;
 			-- The 16 binary conditions are exhaustive. Avoid retaining the
 			-- previous value for non-binary simulation states, which GHDL
 			-- otherwise emits as combinational feedback.

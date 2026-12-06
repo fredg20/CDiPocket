@@ -87,6 +87,9 @@ COMPONENT TG68KdotC_Kernel
       nWr            : out std_logic;
       nUDS, nLDS     : out std_logic;
       nResetOut      : out std_logic;
+      audio_scr_prefetch : in std_logic := '0';
+      exec_pc_out    : out std_logic_vector(31 downto 0);
+      debug_d0_out   : out std_logic_vector(31 downto 0);
       skipFetch      : out std_logic
 --      longword       : out std_logic;
 --      clr_berr       : out std_logic;
@@ -167,6 +170,9 @@ cpu1: TG68KdotC_Kernel
       nUDS => uds_in,            -- : out std_logic;
       nLDS => lds_in,            -- : out std_logic;
       nResetOut => nResetOut,    -- : out std_logic;
+      audio_scr_prefetch => '0',
+      exec_pc_out => open,
+      debug_d0_out => open,
       skipFetch => skipFetch     -- : out std_logic
    );
  

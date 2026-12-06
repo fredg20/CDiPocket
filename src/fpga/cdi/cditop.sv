@@ -361,6 +361,7 @@ module cditop (
 
     wire vmpeg_intreq;
     wire vmpeg_intack;
+    wire audio_prefetch_room, audio_dma_request, audio_dma_done;
 
     rgb888_s fmv_video_out;
     rgb888_s mcd212_video_out;
@@ -372,6 +373,7 @@ module cditop (
     assign vmpeg_intreq = 0;
     assign vmpeg_dma_req = 0;
     assign vmpeg_dma_rdy = 0;
+    assign {audio_prefetch_room, audio_dma_request, audio_dma_done} = 0;
     assign mpeg_ram_enabled = 0;
     assign mpeg_dsp_volume = '0;
     assign mpeg_audio_left = 0;
@@ -402,6 +404,7 @@ module cditop (
         .debug_disable_vcd_clock,
         .debug_activate_vcd_filter,
         .mpeg_ram_enabled(mpeg_ram_enabled),
+        .audio_prefetch_room, .audio_dma_request, .audio_dma_done,
         .hsync(HSync),
         .vsync(VSync),
         .hblank(HBlank),
@@ -448,6 +451,8 @@ module cditop (
     scc68070 scc68070_0 (
         .clk(clk30),
         .reset(reset68k),  // External sync reset on emulated system
+        .audio_prefetch_reset(cd_img_mount || config_disable_vmpeg),
+        .audio_prefetch_room, .audio_dma_request, .audio_dma_done,
         .write_strobe(write_strobe),
         .as(as),
         .lds(lds),

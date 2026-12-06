@@ -4,6 +4,10 @@
 module scc68070 (
     input clk,
     input reset,
+    input audio_prefetch_reset,
+    input audio_prefetch_room,
+    input audio_dma_request,
+    input audio_dma_done,
 
     // CPU Bus
     output bit write_strobe,
@@ -52,6 +56,8 @@ module scc68070 (
     wire [1:0] busstate;
     wire [2:0] fc;
     wire [31:0] internal_addr;
+    wire [31:0] exec_pc, compare_d0;
+    wire audio_scr_prefetch;
 
     wire internal_LDSn;
     wire internal_UDSn;
@@ -232,9 +238,25 @@ module scc68070 (
         .nUDS(internal_UDSn),
         .nLDS(internal_LDSn),
         .nResetOut(nResetOut),
+        .audio_scr_prefetch(audio_scr_prefetch),
+        .exec_pc_out(exec_pc),
+        .debug_d0_out(compare_d0),
         .skipFetch(skipFetch)
     );
     /*verilator tracing_on*/
+
+    wire cpu_data_read = clkena_in && !skipFetch && busstate == 2'b10;
+    cdi_dvc_audio_prefetch audio_prefetch (
+        .clk, .reset(reset || audio_prefetch_reset),
+        .pc(exec_pc), .d0(compare_d0), .address(internal_addr[23:1]),
+        .byte_read(cpu_data_read && (internal_lds ^ internal_uds)),
+        .word_read(cpu_data_read && internal_lds && internal_uds),
+        .control_write(clkena_in && !skipFetch && !internal_nWr && internal_uds),
+        .byte_data(internal_uds ? internal_data_in[15:8] : internal_data_in[7:0]),
+        .word_data(internal_data_in), .write_data(data_out),
+        .audio_dma_request, .audio_dma_done, .audio_prefetch_room,
+        .prefetch(audio_scr_prefetch)
+    );
 
     struct packed {
         bit [1:0] channel_mode;

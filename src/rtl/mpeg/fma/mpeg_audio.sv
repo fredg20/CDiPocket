@@ -11,6 +11,7 @@ module mpeg_audio (
     input [7:0] data_byte,
     input data_strobe,
     output fifo_full,
+    output fifo_prefetch_space,
 
     output bit signed [15:0] audio_left,
     output bit signed [15:0] audio_right,
@@ -28,17 +29,18 @@ module mpeg_audio (
     output bit [31:0] mpeg_audio_header
 );
 
-    // 8kB of MPEG stream memory to fill from outside
+    localparam FIFO_ADDRESS_BITS = 14;
+    localparam [27:0] FIFO_CAPACITY = 28'd1 << FIFO_ADDRESS_BITS;
     wire [31:0] mpeg_in_fifo_out;
 
-    mpeg_input_stream_fifo_8k in_fifo (
+    mpeg_input_stream_fifo_8k #(.BYTE_ADDRESS_BITS(FIFO_ADDRESS_BITS)) in_fifo (
         .clk,
         // In, invert endianness at the same time
-        .waddr({mpeg_stream_fifo_write_adr[12:2], 2'b11 - mpeg_stream_fifo_write_adr[1:0]}),
+        .waddr({mpeg_stream_fifo_write_adr[FIFO_ADDRESS_BITS-1:2], 2'b11 - mpeg_stream_fifo_write_adr[1:0]}),
         .wdata(data_byte),
         .we(data_strobe),
         // Out (32 bit CPU interface)
-        .raddr(dmem_cmd_payload_address[12:2]),
+        .raddr(dmem_cmd_payload_address[FIFO_ADDRESS_BITS-1:2]),
         .q(mpeg_in_fifo_out)
     );
 
@@ -48,7 +50,9 @@ module mpeg_audio (
     wire [27:0] mpeg_stream_fifo_read_adr = mpeg_stream_byte_index[27:0];
 
     wire [27:0] fifo_level = mpeg_stream_fifo_write_adr - mpeg_stream_fifo_read_adr;
-    assign fifo_full = mpeg_stream_fifo_write_adr > (mpeg_stream_fifo_read_adr + 28'd8000);
+    assign fifo_full = mpeg_stream_fifo_write_adr > (mpeg_stream_fifo_read_adr + FIFO_CAPACITY - 28'd192);
+    // Reserve 3 KiB for a full madriv transfer and any prefix before the pack.
+    assign fifo_prefetch_space = fifo_level <= FIFO_CAPACITY - 28'd3072;
 
     always_ff @(posedge clk) begin
         event_decoding_started <= 0;

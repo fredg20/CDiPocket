@@ -35,6 +35,7 @@ module vmpeg (
     // Audio Out
     output signed [15:0] audio_left,
     output signed [15:0] audio_right,
+    output wire audio_prefetch_room, audio_dma_request, audio_dma_done,
     input sample_tick44,
     input clk45tick,
     output linear_volume_s dsp_volume,
@@ -76,7 +77,19 @@ module vmpeg (
     bit fmv_reset_persistent_storage = 0;
 
     wire fma_fifo_full;
+    wire fma_fifo_prefetch_space, fma_playback_active;
     wire fmv_fifo_full;
+
+    bit fma_playback_started = 0;
+    always @(posedge clk) begin
+        if (reset || dsp_reset_input_fifo) fma_playback_started <= 0;
+        else if (fma_dsp_enable && fma_playback_active) fma_playback_started <= 1;
+    end
+    assign audio_prefetch_room = fma_playback_started &&
+                                 fma_fifo_prefetch_space && !dma_active && !dsp_reset_input_fifo;
+    assign audio_dma_request = !reset && access && bus_ack && write_strobe &&
+                               address[15:1] == 15'h1800 && din[15];
+    assign audio_dma_done = !reset && done_in && ack && dma_for_fma;
 
     wire [31:0] fma_mpeg_audio_header;
 
@@ -88,10 +101,11 @@ module vmpeg (
         .data_byte(mpeg_data),
         .data_strobe(fma_data_valid && fma_packet_body),
         .fifo_full(fma_fifo_full),
+        .fifo_prefetch_space(fma_fifo_prefetch_space),
         .audio_left(audio_left),
         .audio_right(audio_right),
         .sample_tick44(sample_tick44),
-        .playback_active(),
+        .playback_active(fma_playback_active),
         .event_decoding_started(fma_event_decoding_started),
         .event_frame_decoded(fma_event_frame_decoded),
         .event_underflow(fma_event_underflow),

@@ -17,6 +17,9 @@ entity tg68kdotc_verilog_wrapper is
       nWr            : out std_logic;
       nUDS, nLDS     : out std_logic;
       nResetOut      : out std_logic;
+      audio_scr_prefetch : in std_logic := '0';
+      exec_pc_out    : out std_logic_vector(31 downto 0);
+      debug_d0_out   : out std_logic_vector(31 downto 0);
       skipFetch      : out std_logic
   );
 end entity;
@@ -42,6 +45,9 @@ begin
       nUDS => nUDS,
       nLDS => nLDS,
       nResetOut => nResetOut,
+      audio_scr_prefetch => audio_scr_prefetch,
+      exec_pc_out => exec_pc_out,
+      debug_d0_out => debug_d0_out,
       skipFetch => skipFetch
     );
 
