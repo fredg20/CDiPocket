@@ -1,14 +1,14 @@
 # Philips CDi pour Analogue Pocket
 
-Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. Le dépôt contient la version de développement **0.5.3-dev.11**, qui accepte les images ISO brutes depuis leur CUE. Le paquet **0.5.2** corrige les coupures audio MPEG sur la cartouche vidéo numérique (DVC). [Releases GitHub](https://github.com/fredg20/CDiPocket/releases)
+Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **0.5.3** ouvre le sélecteur de disques au lancement et prend en charge les images ISO brutes via leur CUE. [Notes de la version 0.5.3](dist/RELEASE-0.5.3.md) · [Releases GitHub](https://github.com/fredg20/CDiPocket/releases)
 
 ## Installation
 
 1. Utiliser une Analogue Pocket équipée d’Analogue OS **2.3 ou plus récent**.
-2. Extraire le paquet à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et apparaît sous **Philips CDi** dans openFPGA. Pour construire le paquet de développement localement, suivre la section [Compilation](#compilation).
+2. Extraire `CDiPocket-0.5.3.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et apparaît sous **Philips CDi** dans openFPGA. Pour construire un paquet localement, suivre la section [Compilation](#compilation).
 3. Placer les images de disques dans `Assets/cdi/common/`, puis lancer **CDi** dans **Philips CDi**.
 
-`CDiPocket-0.5.2.zip` installe les trois ROM dans `Assets/cdi/common/`. Pour un paquet compilé localement, placer ses ROM dans ce même dossier avec les noms et tailles suivants.
+`CDiPocket-0.5.3.zip` installe les trois ROM dans `Assets/cdi/common/`. Pour un paquet compilé localement, placer ses ROM dans ce même dossier avec les noms et tailles suivants.
 
 | Fichier | Taille | Rôle |
 | --- | ---: | --- |
@@ -22,12 +22,12 @@ Sauvegarder `Saves/cdi/common/nvram.sav`. Après avoir installé le nouveau paqu
 
 ## Disques et réglages
 
-En **0.5.3-dev.11**, sélectionner le disque à l’ouverture du cœur. Avec le BIOS CD-i 200, un jeu choisi par son CUE démarre directement. Pour un CDIP, utiliser le menu Philips une fois le disque chargé. En **0.5.2**, ouvrir le sélecteur de disques depuis **Core Settings → Load CD-i Disc**.
+En **0.5.3**, sélectionner le disque à l’ouverture du cœur. Avec le BIOS CD-i 200, un jeu choisi par son CUE démarre directement. Pour un CDIP, utiliser le menu Philips une fois le disque chargé. En **0.5.2**, ouvrir le sélecteur de disques depuis **Core Settings → Load CD-i Disc**.
 
 | Format de disque | Chargement |
 | --- | --- |
 | CUE monopiste avec BIN | Sélectionner le CUE avec une piste `CDI/2352` ou `MODE2/2352` et `INDEX 01 00:00:00`. Placer le BIN à côté du CUE. La 0.5.2 permet aussi de sélectionner directement le BIN brut. |
-| CUE monopiste avec ISO brut | À partir de la 0.5.3-dev.11, sélectionner le CUE qui référence l’ISO Mode 2 à secteurs de 2 352 octets. Garder les deux fichiers dans le même dossier. |
+| CUE monopiste avec ISO brut | À partir de la 0.5.3, sélectionner le CUE qui référence l’ISO Mode 2 à secteurs de 2 352 octets. Garder les deux fichiers dans le même dossier. |
 | Disque multipiste ou CD audio | Convertir le CUE et les fichiers qu’il référence en CDIP, puis sélectionner le fichier `.cdip`. |
 
 Le [convertisseur CUE vers CDIP](tools/cue_to_cdip.py) utilise Python 3.10 ou plus récent. Par défaut, le CDIP est créé à côté du CUE.
@@ -44,7 +44,7 @@ Pour changer de disque pendant une partie, utiliser **Load CD-i Disc**. Le lecte
 
 ## Essais sur la Pocket
 
-- **0.5.3-dev.11**. Le chargement CUE/ISO a été confirmé avec *Tetris (1992)(Philips)(EU-US)[!]* et un deuxième jeu.
+- **0.5.3**. Le chargement CUE/ISO a été confirmé avec *Tetris (1992)(Philips)(EU-US)[!]* et un deuxième jeu sur le bitstream de la 0.5.3-dev.11 repris dans cette version.
 - **0.5.3-dev.10**. Le CUE/BIN de *Tetris (USA, Europe)* a lancé le jeu directement en **NTSC (60 Hz)**.
 - **0.5.2**. Les mires DVC NTSC et PAL atteignent leur fin normale avec une image et un son continus, y compris après un démarrage à froid en PAL. La lecture, le saut de piste et l’arrêt fonctionnent sur un CD audio et sur un disque mixte vidéo et CD audio au format CDIP. La sauvegarde de *Link – The Faces of Evil* se recharge après **Quit** et relance, ainsi qu’après le passage d’**Auto** à **PAL (50 Hz)**.
 - **Prototype DVC 0.3.15**. Plusieurs scènes de *Space Ace* ont été vérifiées, y compris un nouvel essai après un échec.
@@ -68,7 +68,7 @@ $cdiVersion = (Get-Content core.json -Raw | ConvertFrom-Json).core.metadata.vers
 python experiments/dvc/package.py src "dist/CDiPocket-$cdiVersion-local.zip" --main
 ```
 
-Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.2-sources.zip` de la release contient les sources des firmwares MPEG et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).
+Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.3-sources.zip` contient les sources des firmwares MPEG et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).
 
 ## Crédits et licences
 
