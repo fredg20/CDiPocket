@@ -294,11 +294,15 @@ wire        slave_rom_ready;
 wire        nvram_selected;
 wire [31:0] nvram_rd_data;
 wire        region_selected = bridge_addr == 32'h14000000;
+wire        autoplay_selected = bridge_addr == 32'h1400000C;
 reg  [1:0]  region_mode = 0;
+reg         autoplay_enabled = 1'b1;
 
 always @(posedge clk_74a) begin
     if (bridge_wr && region_selected)
         region_mode <= bridge_wr_data <= 32'd2 ? bridge_wr_data[1:0] : 2'd0;
+    if (bridge_wr && autoplay_selected)
+        autoplay_enabled <= bridge_wr_data == 32'd1;
 end
 
 always @(*) begin
@@ -312,6 +316,8 @@ always @(*) begin
         bridge_rd_data = disc_path_rd_data;
     else if (region_selected)
         bridge_rd_data = {30'd0, region_mode};
+    else if (autoplay_selected)
+        bridge_rd_data = {31'd0, autoplay_enabled};
     else
         bridge_rd_data = 0;
 end
@@ -479,7 +485,7 @@ cdi_pocket_system #(.PROBE_ONLY(1)) cdi (
 cdi_pocket_system cdi (
 `endif
     .host_clk(clk_74a), .host_reset_n(reset_n),
-    .region_mode(region_mode),
+    .region_mode(region_mode), .autoplay_enabled(autoplay_enabled),
     .boot_done(status_boot_done), .setup_done(status_setup_done), .running(status_running),
     .rtc_valid(rtc_valid), .rtc_date_bcd(rtc_date_bcd), .rtc_time_bcd(rtc_time_bcd),
     .slot_request_write(dataslot_requestwrite), .slot_id(dataslot_requestwrite_id),
@@ -498,7 +504,8 @@ cdi_pocket_system cdi (
     .bridge_wr_data(bridge_wr_data), .slave_rom_selected(slave_rom_selected),
     .slave_rom_ready(slave_rom_ready), .slave_rom_rd_data(slave_rom_rd_data),
     .nvram_selected(nvram_selected), .nvram_rd_data(nvram_rd_data),
-    .buttons(cont1_key[6:0]), .video_rgb(video_rgb), .video_rgb_clock(video_rgb_clock),
+    .buttons(cont1_key[6:0]), .analog_pad_connected(cont1_key[31:28] == 4'h3),
+    .left_stick(cont1_joy[15:0]), .video_rgb(video_rgb), .video_rgb_clock(video_rgb_clock),
     .video_rgb_clock_90(video_rgb_clock_90), .video_hs(video_hs), .video_vs(video_vs),
     .video_de(video_de), .video_skip(video_skip),
     .audio_mclk(audio_mclk), .audio_dac(audio_dac), .audio_lrck(audio_lrck),

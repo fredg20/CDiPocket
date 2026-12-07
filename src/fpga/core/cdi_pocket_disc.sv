@@ -30,6 +30,7 @@ module cdi_pocket_disc #(
 
     input  wire        clk,
     input  wire        run,
+    input  wire        reinsert_playable_disc,
     input  wire        sector_tick,
     input  wire [31:0] seek_lba,
     input  wire        seek,
@@ -38,7 +39,8 @@ module cdi_pocket_disc #(
     output reg         mounted = 0,
     output reg         audio_disc = 0,
     output reg         initial_media_ready = 0,
-    output reg         startup_cue = 0,
+    output reg         startup_disc_playable = 0,
+    output wire        playable_disc_loaded,
     output reg         disc_prefers_ntsc = 0,
     output wire        disc_region_valid,
     output reg  [15:0] cd_data = 0,
@@ -59,6 +61,10 @@ module cdi_pocket_disc #(
     localparam HEADER_BYTES = 4096;
     localparam PACKED_REMAINDER = 1024;
     localparam MAX_IMAGE_BYTES = HEADER_BYTES + MAX_SECTORS * PACKED_BYTES + SECTOR_BYTES - 1;
+    // The primary volume descriptor starts at logical sector 16. Read
+    // through the first byte of its application identifier (24 + 574).
+    localparam PVD_SECTOR = 16;
+    localparam PVD_PROBE_BYTES = 600;
 
     // APF requests permission before registering a boot asset, even when
     // deferload leaves the file on the card for later target reads.
@@ -91,7 +97,7 @@ module cdi_pocket_disc #(
     reg packed_host = 0, audio_disc_host = 0, cue_host = 0;
     reg [8:0] toc_frames_host = 12;
     reg media_changed_host = 0, preparing_host = 0, ntsc_host = 0;
-    reg startup_published = 0, startup_is_cue = 0;
+    reg startup_published = 0, published_playable = 0;
     reg [18:0] published_sectors = 0;
     reg [8:0] published_toc_frames = 12;
     reg published_packed = 0, published_audio = 0, published_ntsc = 0;
@@ -138,7 +144,7 @@ module cdi_pocket_disc #(
         HOST_OPEN_SIZE, HOST_CLASSIFY, HOST_DIVIDE, HOST_PUBLISH
     } host_state_t;
     host_state_t host_state = HOST_IDLE;
-    typedef enum logic [1:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL} read_kind_t;
+    typedef enum logic [2:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL, READ_PVD} read_kind_t;
     read_kind_t read_kind = READ_SECTORS;
     reg done_cleared = 0;
     reg [11:0] words_received = 0;
@@ -179,6 +185,10 @@ module cdi_pocket_disc #(
     wire bin_slot_updated = slot_update && slot_update_id == CUE_BIN_SLOT;
 
     reg [31:0] packed_magic, packed_sectors, packed_toc_frames, packed_audio_flag;
+    reg pvd_form1, pvd_native, pvd_bridge, pvd_cd_rtos, pvd_has_application;
+    reg pvd_read_ok = 0;
+    wire pvd_playable = pvd_read_ok && pvd_form1 && pvd_cd_rtos &&
+                        (pvd_native || pvd_bridge) && pvd_has_application;
     reg [31:0] toc_ram [0:1023];
     reg [9:0] toc_read_addr = 0;
     reg [31:0] toc_word;
@@ -211,6 +221,26 @@ module cdi_pocket_disc #(
                 endcase
             end else if (read_kind == READ_SECTORS) begin
                 cache_ram[{request_group[0], words_received}] <= bridge_data;
+            end else if (read_kind == READ_PVD) begin
+                case (words_received)
+                    3: pvd_form1 <= bridge_data[7:0] == 8'd2;
+                    4: pvd_form1 <= pvd_form1 && !bridge_data[13];
+                    6: begin
+                        pvd_native <= bridge_data == 32'h0143442D;  // Type 1, "CD-"
+                        pvd_bridge <= bridge_data == 32'h01434430;  // Type 1, "CD0"
+                    end
+                    7: begin
+                        pvd_native <= pvd_native && bridge_data[31:8] == 24'h492001;  // "I ", version 1
+                        pvd_bridge <= pvd_bridge && bridge_data[31:8] == 24'h303101;  // "01", version 1
+                    end
+                    8: pvd_cd_rtos <= bridge_data == "CD-R";
+                    9: pvd_cd_rtos <= pvd_cd_rtos && bridge_data == "TOS ";
+                    10: pvd_bridge <= pvd_bridge && bridge_data == "CD-B";
+                    11: pvd_bridge <= pvd_bridge && bridge_data == "RIDG";
+                    12: pvd_bridge <= pvd_bridge && bridge_data == "E   ";
+                    149: pvd_has_application <= bridge_data[15:8] > 8'h20 && bridge_data[15:8] < 8'h7f;
+                    default: ;
+                endcase
             end
         end
     end
@@ -221,10 +251,8 @@ module cdi_pocket_disc #(
         target_openfile <= 0;
         scan_path <= 0;
         parse_cue <= 0;
-        if (!host_ready) begin
+        if (!host_ready)
             startup_published <= 0;
-            startup_is_cue <= 0;
-        end
         if ((host_state == HOST_OPEN_WAIT || host_state == HOST_OPEN_SIZE) &&
             (bin_table_write || bin_slot_updated)) begin
             opened_size <= bin_table_write ? bridge_data : slot_update_size;
@@ -246,6 +274,7 @@ module cdi_pocket_disc #(
                     packed_host <= 0;
                     audio_disc_host <= 0;
                     cue_host <= 0;
+                    pvd_read_ok <= 0;
                     toc_frames_host <= 12;
                     ntsc_host <= 0;
                     host_state <= queued_size == 0 ? HOST_PUBLISH : HOST_GETFILE_START;
@@ -346,7 +375,16 @@ module cdi_pocket_disc #(
                                 toc_frames_host <= packed_toc_frames[8:0];
                                 if (packed_audio_flag[0])
                                     ntsc_host <= 0;
+                                else if (packed_sectors > PVD_SECTOR) begin
+                                    read_kind <= READ_PVD;
+                                    target_offset <= HEADER_BYTES + PVD_SECTOR * PACKED_BYTES;
+                                    target_length <= PVD_PROBE_BYTES;
+                                    words_received <= 0;
+                                    host_state <= HOST_START;
+                                end
                             end
+                        end else if (read_kind == READ_PVD) begin
+                            pvd_read_ok <= transfer_ok;
                         end else if (transfer_ok) begin
                             if (read_kind == READ_CUE && image_size[1:0] != 0) begin
                                 target_offset <= image_size - 32'd4;
@@ -408,10 +446,8 @@ module cdi_pocket_disc #(
             end
             HOST_PUBLISH: begin
                 if (!media_queued && !new_media) begin
-                    if (!startup_published) begin
-                        startup_published <= 1;
-                        startup_is_cue <= cue_host && disc_sectors_host != 0;
-                    end
+                    startup_published <= 1;
+                    published_playable <= disc_sectors_host != 0 && (cue_host || pvd_playable);
                     published_sectors <= disc_sectors_host;
                     published_toc_frames <= toc_frames_host;
                     published_packed <= packed_host;
@@ -431,7 +467,7 @@ module cdi_pocket_disc #(
     reg packed_disc = 0;
     reg [8:0] toc_frames = 12;
     reg [5:0] mount_ticks = 0;
-    reg hold_startup_disc = 0;
+    reg hold_startup_disc = 0, disc_playable = 0;
     reg [1:0] cache_valid = 0;
     reg [16:0] cache_group [0:1];
     reg filling = 0, discard_fill = 0, retry_wait = 0;
@@ -446,8 +482,9 @@ module cdi_pocket_disc #(
     wire [18:0] sectors_left = disc_sectors - {wanted_group, 2'b00};
     wire in_track = position >= FIRST_LBA && file_sector < disc_sectors;
     wire media_pending = host_ready_cdi && startup_sync[2] && media_changed != seen_media;
-    wire starting_with_cue = !initial_media_ready && startup_is_cue;
+    wire starting_with_playable_disc = !initial_media_ready && published_playable;
     assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
+    assign playable_disc_loaded = disc_playable && disc_region_valid;
     reg streaming = 0, frame_toc = 0, frame_packed = 0;
     reg [10:0] frame_word = 0;
     reg [5:0] word_clock = 0;
@@ -461,26 +498,35 @@ module cdi_pocket_disc #(
         // alone can let synthesis reduce the one-way ready latch to a constant.
         if (!host_ready_cdi) begin
             initial_media_ready <= 0;
-            startup_cue <= 0;
+            startup_disc_playable <= 0;
             seen_media <= 0;
             mounted <= 0;
             hold_startup_disc <= 0;
+            disc_playable <= 0;
             mount_ticks <= 0;
         end else if (media_pending) begin
             seen_media <= media_changed;
-            // A CUE selected at boot starts with a closed tray and a disc
-            // already inside, before the SLAVE starts talking to the servo.
-            mounted <= starting_with_cue;
-            hold_startup_disc <= starting_with_cue;
+            // Insert a playable disc before the SLAVE starts talking to the servo.
+            mounted <= starting_with_playable_disc;
+            hold_startup_disc <= starting_with_playable_disc;
+            disc_playable <= published_playable;
             if (!initial_media_ready) begin
                 initial_media_ready <= 1;
-                startup_cue <= startup_is_cue;
+                startup_disc_playable <= published_playable;
+            end else if (hold_startup_disc && !run) begin
+                startup_disc_playable <= 0;
             end
             disc_sectors <= published_sectors;
             packed_disc <= published_packed;
             toc_frames <= published_toc_frames;
             audio_disc <= published_audio;
             disc_prefers_ntsc <= published_ntsc;
+            mount_ticks <= 0;
+        end else if (reinsert_playable_disc && playable_disc_loaded) begin
+            // Present the current disc to the player while it restarts.
+            mounted <= 1;
+            hold_startup_disc <= 1;
+            startup_disc_playable <= 1;
             mount_ticks <= 0;
         end else if (!hold_startup_disc && (preparing || !run)) begin
             mounted <= 0;

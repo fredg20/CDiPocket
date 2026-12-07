@@ -14,6 +14,17 @@
                     { "name": "PAL (50 Hz)", "value": 0 },
                     { "name": "NTSC (60 Hz)", "value": 1 }
                 ]
+            },
+            {
+                "name": "Autoplay",
+                "id": 2,
+                "type": "check",
+                "enabled": true,
+                "persist": true,
+                "address": "0x1400000C",
+                "defaultval": 1,
+                "value": 1,
+                "value_off": 0
             }
         ],
         "messages": []

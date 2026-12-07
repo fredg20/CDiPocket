@@ -8,13 +8,15 @@ Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **
 2. Extraire `CDiPocket-0.5.3.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et apparaît sous **Philips CDi** dans openFPGA. Pour construire un paquet localement, suivre la section [Compilation](#compilation).
 3. Placer les images de disques dans `Assets/cdi/common/`, puis lancer **CDi** dans **Philips CDi**.
 
-`CDiPocket-0.5.3.zip` installe les trois ROM dans `Assets/cdi/common/`. Pour un paquet compilé localement, placer ses ROM dans ce même dossier avec les noms et tailles suivants.
+`CDiPocket-0.5.3.zip` installe les trois ROM dans `Assets/cdi/common/`. À partir de la **0.5.4-dev.2**, les trois ROM sont obligatoires au lancement, y compris pour les jeux qui fonctionnent sans la cartouche vidéo. Pour un paquet compilé localement, placer ses ROM dans ce même dossier avec les noms et tailles suivants.
 
 | Fichier | Taille | Rôle |
 | --- | ---: | --- |
 | `boot0.rom` | 512 Kio | BIOS principal requis |
 | `boot1.rom` | 8 Kio | Firmware SLAVE requis |
-| `boot2.rom` | 128 Kio | Firmware requis pour les titres qui utilisent la cartouche vidéo DVC |
+| `boot2.rom` | 128 Kio (131 072 octets) | Firmware de la cartouche vidéo DVC |
+
+Si la ROM DVC attendue manque, choisir `boot2.rom` dans le sélecteur de fichiers `.rom` de la Pocket. Le lancement reprend avec le disque déjà sélectionné. Avec le BIOS CD-i 200, un CUE compatible et **Autoplay** activé, le jeu démarre directement. Le message `File ID [5] size bad` indique que la ROM DVC a une taille incorrecte. Vérifier que `Assets/cdi/common/boot2.rom` fait exactement 131 072 octets.
 
 ### Mise à jour depuis `Developer.CDi`
 
@@ -37,7 +39,9 @@ python tools/cue_to_cdip.py "Mon disque.cue"
 ```
 
 - **Controls** permet de réassigner **Button 1**, **Button 2** et **Buttons 1 + 2**. Les boutons par défaut sont A, B et X. La croix de direction commande le pointeur.
-- **Video region** permet de choisir **PAL (50 Hz)** ou **NTSC (60 Hz)**. Le lecteur redémarre lors d’un changement de région.
+- **Video region** permet de choisir **PAL (50 Hz)** ou **NTSC (60 Hz)**. Le lecteur redémarre lors d’un changement de région. En **0.5.4-dev.4**, avec **Autoplay** coché, le cœur relance directement le jeu chargé depuis un CUE compatible dans la nouvelle région. Avec **Autoplay** décoché, le menu Philips s’ouvre avec le disque disponible.
+- À partir de la **0.5.4-dev.3**, **Autoplay** est activé par défaut. Décoche cette option dans **Core Settings** pour ouvrir le menu Philips avec le CUE sélectionné et lancer le jeu via **Play CD-i**. Le choix est mémorisé après **Quit**.
+- En **0.5.4-dev.5**, **Autoplay** lance aussi les CDIP dont le descripteur de volume déclare une application CD-i native ou CD Bridge. Ces titres redémarrent directement lors d’un changement de région. Les CD audio et les CDIP dont le titre n’est pas identifié passent par le lecteur Philips.
 - Pour écrire la NVRAM sur la carte, enregistrer dans le jeu puis choisir **Quit** dans le menu Pocket.
 
 Pour changer de disque pendant une partie, utiliser **Load CD-i Disc**. Le lecteur signale le retrait et l’insertion au programme en cours. Le remplacement conserve le réglage vidéo sélectionné.
@@ -49,7 +53,7 @@ Pour changer de disque pendant une partie, utiliser **Load CD-i Disc**. Le lecte
 - **0.5.2**. Les mires DVC NTSC et PAL atteignent leur fin normale avec une image et un son continus, y compris après un démarrage à froid en PAL. La lecture, le saut de piste et l’arrêt fonctionnent sur un CD audio et sur un disque mixte vidéo et CD audio au format CDIP. La sauvegarde de *Link – The Faces of Evil* se recharge après **Quit** et relance, ainsi qu’après le passage d’**Auto** à **PAL (50 Hz)**.
 - **Prototype DVC 0.3.15**. Plusieurs scènes de *Space Ace* ont été vérifiées, y compris un nouvel essai après un échec.
 
-La prise en charge native des CHD et des CUE multipistes reste à faire.
+La prise en charge native des CUE multipistes reste à faire.
 
 ## Compilation
 

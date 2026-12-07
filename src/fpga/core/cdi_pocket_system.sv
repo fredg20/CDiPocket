@@ -6,6 +6,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     input  wire        host_clk,
     input  wire        host_reset_n,
     input  wire [1:0]  region_mode,
+    input  wire        autoplay_enabled,
     output wire        boot_done,
     output wire        setup_done,
     output wire        running,
@@ -44,6 +45,8 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     output wire        nvram_selected,
     output wire [31:0] nvram_rd_data,
     input  wire [6:0]  buttons,
+    input  wire        analog_pad_connected,
+    input  wire [15:0] left_stick,
     output wire [23:0] video_rgb,
     output wire        video_rgb_clock,
     output wire        video_rgb_clock_90,
@@ -119,28 +122,43 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire pll_locked_cdi, reset_n_cdi, sdram_initialized;
     reg [1:0] region_mode_boot = 0;
     wire [1:0] region_mode_cdi;
+    reg autoplay_boot = 1'b1;
+    wire autoplay_boot_cdi;
     reg  region_ntsc_boot = 0;
     wire reset_action = bridge_wr && bridge_addr == 32'h14000004 && bridge_wr_data == 32'd1;
     wire eject_action = host_reset_n && bridge_wr && bridge_addr == 32'h14000008 && bridge_wr_data == 32'd1;
     wire region_setting_changed = region_mode != region_mode_boot;
     reg reset_request_host = 0, reset_request_seen = 0;
-    wire reset_request_cdi;
+    reg restart_autoplay_host = 0;
+    wire reset_request_sync_cdi, restart_autoplay_cdi;
+    reg reset_request_cdi = 0;
     wire host_restart = reset_request_cdi != reset_request_seen;
     wire [6:0] cdi_buttons;
+    wire cdi_analog_pad_connected;
+    wire [15:0] cdi_left_stick;
     synch_3 lock_main(.i(pll_locked), .o(pll_locked_cdi), .clk(clk30));
     synch_3 mem_setup(.i(sdram_initialized), .o(boot_done), .clk(host_clk));
     synch_3 reset_cdc(.i(host_reset_n), .o(reset_n_cdi), .clk(clk30));
-    synch_3 reset_request_sync(.i(reset_request_host), .o(reset_request_cdi), .clk(clk30));
+    synch_3 #(2) reset_request_sync(.i({reset_request_host, restart_autoplay_host}),
+                                    .o({reset_request_sync_cdi, restart_autoplay_cdi}), .clk(clk30));
     synch_3 #(2) region_cdc(.i(region_mode_boot), .o(region_mode_cdi), .clk(clk30));
+    synch_3 autoplay_cdc(.i(autoplay_boot), .o(autoplay_boot_cdi), .clk(clk30));
     synch_3 #(7) pad_cdc(.i(buttons), .o(cdi_buttons), .clk(clk30));
+    synch_3 #(17) stick_cdc(.i({analog_pad_connected, left_stick}),
+                           .o({cdi_analog_pad_connected, cdi_left_stick}), .clk(clk30));
 
     always @(posedge host_clk) begin
         // APF can write the same menu value repeatedly. Only a new
         // region or an explicit player action should restart a live player.
         if (!host_reset_n || region_setting_changed)
             region_mode_boot <= region_mode;
-        if (host_reset_n && (reset_action || eject_action || region_setting_changed))
+        // Apply the saved preference before Reset Exit.
+        if (!host_reset_n)
+            autoplay_boot <= autoplay_enabled;
+        if (host_reset_n && (reset_action || eject_action || region_setting_changed)) begin
             reset_request_host <= !reset_request_host;
+            restart_autoplay_host <= region_setting_changed && autoplay_enabled && !reset_action && !eject_action;
+        end
     end
 
     wire slave_ok, slave_error, slave_ready_cdi, slave_error_cdi;
@@ -209,10 +227,12 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire [31:0] bios_crc;
     // Magnavox CD-i 200 BIOS used by the Mono I release.
     wire cdi200_play_rom = bios_ready && bios_crc == 32'hbe9a65b9;
-    wire initial_media_ready, startup_cue;
+    wire initial_media_ready, startup_disc_playable, playable_disc_loaded;
     reg boot_media_seen = 0;
     reg autoplay_allowed = 1;
-    wire play_direct = roms_ready && startup_cue && autoplay_allowed && cdi200_play_rom;
+    wire reinsert_playable_disc = host_restart && restart_autoplay_cdi && cdi200_play_rom && playable_disc_loaded;
+    wire autoplay_startup = startup_disc_playable && autoplay_allowed;
+    wire play_direct = roms_ready && autoplay_startup && cdi200_play_rom;
     wire play_pending;
     reg auto_region_locked = 0;
     reg [7:0] reset_ticks = 0;
@@ -225,14 +245,16 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     // Hold the player in reset while the region setting settles. APF and
     // the NVRAM loader stay active so the selected disc can be remounted.
     always @(posedge clk30) begin
+        // Let the associated autoplay flag settle before consuming the request.
+        reset_request_cdi <= reset_request_sync_cdi;
         reset_request_seen <= reset_request_cdi;
         boot_media_seen <= initial_media_ready;
         // The player can reset itself during startup. Keep the selected
         // boot path until a Pocket reset, region change, or eject action.
         if (!reset_n_cdi)
-            autoplay_allowed <= 1;
+            autoplay_allowed <= autoplay_boot_cdi;
         else if (host_restart)
-            autoplay_allowed <= 0;
+            autoplay_allowed <= reinsert_playable_disc;
         // Select the Auto region on the first mount after a reset. A later
         // disc swap must leave the player running, even if the filenames differ.
         if (!reset_n_cdi || host_restart)
@@ -338,10 +360,10 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .path_selected(disc_path_selected), .path_rd_data(disc_path_rd_data),
         .target_read, .target_getfile, .target_openfile, .target_slot,
         .target_offset, .target_length, .target_done, .target_error,
-        .clk(clk30), .run, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
+        .clk(clk30), .run, .reinsert_playable_disc, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
-        .initial_media_ready, .startup_cue,
+        .initial_media_ready, .startup_disc_playable, .playable_disc_loaded,
         .disc_prefers_ntsc, .disc_region_valid, .delivered(cd_sector_delivered)
     );
 
@@ -437,8 +459,10 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire slave_rts;
     wire [15:0] joystick = {9'b0, cdi_buttons[6:4], cdi_buttons[0], cdi_buttons[1],
                             cdi_buttons[2], cdi_buttons[3]};
+    // Convert both APF axes from unsigned (center 0x80) to signed CD-i deltas.
+    wire [15:0] analog_joystick = cdi_analog_pad_connected ? (cdi_left_stick ^ 16'h8080) : 16'd0;
     pointing_device pad (
-        .clk(clk30), .mister_joystick(joystick), .mister_joystick_analog(16'd0),
+        .clk(clk30), .mister_joystick(joystick), .mister_joystick_analog(analog_joystick),
         .mister_mouse(25'd0), .rts(slave_rts), .overclock(1'b0), .speed_setting(3'd1),
         .serial_out(pad_tx)
     );
@@ -468,7 +492,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .audio_left(audio_left), .audio_right(audio_right),
         .fail_not_enough_words(), .fail_too_much_data(),
         .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1),
-        .config_auto_play(startup_cue && autoplay_allowed),
+        .config_auto_play(autoplay_startup),
         .config_disable_vmpeg(!dvc_ready), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
     );
     end endgenerate

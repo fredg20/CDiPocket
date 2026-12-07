@@ -1,13 +1,13 @@
 CD-i Pocket
 
 Philips CD-i Mono I.
-Requires boot0.rom (CD-i BIOS) and boot1.rom (SLAVE firmware).
+Requires boot0.rom (CD-i BIOS), boot1.rom (SLAVE firmware), and boot2.rom (DVC firmware).
 Amber: loading or verifying the BIOS. Red: ROM transfer or memory verification error.
 
-Optional Digital Video Cartridge: place a 128 KiB boot2.rom in Assets/cdi/common.
+Place the three ROMs in Assets/cdi/common. The DVC firmware must be exactly 128 KiB.
 Save in the game, then use Quit to write the shared CD-i NVRAM to the card.
 
 Place a single-track CUE and its raw 2352-byte BIN or ISO in the same folder under Assets/cdi/common.
-With the CD-i 200 BIOS, select the CUE at startup to play the title directly.
-Convert multi-track CUEs and audio discs to CDIP and use the Philips menu.
+With the CD-i 200 BIOS, Autoplay starts a selected CUE directly. Disable Autoplay to use the Philips menu at the next startup.
+Convert multi-track CUEs and audio discs to CDIP. Autoplay starts recognized CD-i titles. Audio discs open in the Philips player.
 Use Load CD-i Disc in Core Settings to change discs during play.

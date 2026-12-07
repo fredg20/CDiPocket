@@ -55,7 +55,7 @@
             {
                 "name": "DVC ROM",
                 "id": 5,
-                "required": false,
+                "required": true,
                 "parameters": 8,
                 "filename": "boot2.rom",
                 "extensions": ["rom"],

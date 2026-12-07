@@ -7,6 +7,11 @@ module cdi_pocket_disc_tb;
     localparam PACKED_BYTES = 2376;
     localparam HEADER_BYTES = 4096;
     localparam PACKED_SIZE = 29248;
+    localparam PVD_SECTORS = 20;
+    localparam PVD_IMAGE_SIZE = 52768;
+    localparam PVD_OFFSET = HEADER_BYTES + 16 * PACKED_BYTES;
+    localparam NATIVE_PVD = 5, BRIDGE_PVD = 6, UNKNOWN_PVD = 7;
+    localparam EMPTY_APPLICATION = 8, SHORT_PVD = 9, FORM2_PVD = 10;
     reg host_clk = 0, clk = 0;
     always #7 host_clk = !host_clk;
     always #17 clk = !clk;
@@ -26,10 +31,10 @@ module cdi_pocket_disc_tb;
     reg target_done = 1;
     reg [2:0] target_error = 0;
     reg eject = 0;
-    reg run = 0, sector_tick = 0, seek = 0, stop = 0;
+    reg run = 0, reinsert_playable_disc = 0, sector_tick = 0, seek = 0, stop = 0;
     reg [31:0] seek_lba = 0;
     wire mount, mounted, audio_disc, cd_data_valid, delivered;
-    wire initial_media_ready, startup_cue;
+    wire initial_media_ready, startup_disc_playable, playable_disc_loaded;
     wire disc_prefers_ntsc, disc_region_valid;
     wire [15:0] cd_data;
     cdi_pocket_disc #(.MOUNT_DELAY(0)) dut (.*);
@@ -38,6 +43,7 @@ module cdi_pocket_disc_tb;
     integer requests = 0;
     integer path_requests = 0;
     integer open_requests = 0;
+    integer pvd_requests = 0;
     string filename;
     string cue_text, expected_bin_path;
     reg [2:0] filename_error = 0;
@@ -58,10 +64,12 @@ module cdi_pocket_disc_tb;
         relative_frame = bcd(frame);
         case (frame / 3)
             0: toc_payload = {version == 3 ? 8'h01 : 8'h41, 16'h0001, 16'd0, relative_frame, 8'd0, 24'h000200};
-            1: toc_payload = {24'h010002, 16'd0, relative_frame, 8'd0, 24'h000204};
+            1: toc_payload = {24'h010002, 16'd0, relative_frame, 8'd0,
+                              version >= NATIVE_PVD ? 24'h000218 : 24'h000204};
             2: toc_payload = {24'h0100a0, 16'd0, relative_frame, 8'd0, version == 3 ? 24'h010000 : 24'h012000};
             3: toc_payload = {24'h0100a1, 16'd0, relative_frame, 8'd0, 24'h020000};
-            default: toc_payload = {24'h0100a2, 16'd0, relative_frame, 8'd0, 24'h000210};
+            default: toc_payload = {24'h0100a2, 16'd0, relative_frame, 8'd0,
+                                    version >= NATIVE_PVD ? 24'h000220 : 24'h000210};
         endcase
     endfunction
 
@@ -84,13 +92,30 @@ module cdi_pocket_disc_tb;
         full_q = {payload, ~crc};
     endfunction
 
+    function automatic [31:0] pvd_word(input integer offset, input integer version);
+        case (offset)
+            12: pvd_word = 32'h00021602;
+            16, 20: pvd_word = version == FORM2_PVD ? 32'h00002800 : 32'h00000800;
+            24: pvd_word = version == NATIVE_PVD ? 32'h0143442D : 32'h01434430;
+            28: pvd_word = version == NATIVE_PVD ? 32'h49200100 : 32'h30310100;
+            32: pvd_word = version == UNKNOWN_PVD ? "ISO " : "CD-R";
+            36: pvd_word = version == UNKNOWN_PVD ? "9660" : "TOS ";
+            40: pvd_word = version == NATIVE_PVD ? "    " : "CD-B";
+            44: pvd_word = version == NATIVE_PVD ? "    " : "RIDG";
+            48: pvd_word = version == NATIVE_PVD ? "    " : "E   ";
+            596: pvd_word = version == EMPTY_APPLICATION ? "    " : "  CD";
+            600: pvd_word = "I/AP";
+            default: pvd_word = 0;
+        endcase
+    endfunction
+
     function automatic [31:0] packed_word(input integer position, input integer version);
         integer frame, offset, sector;
         reg [95:0] q;
         if (position < HEADER_BYTES) begin
             case (position)
                 0: packed_word = version == 4 ? 32'h42414421 : 32'h43444931;
-                4: packed_word = DISC_SECTORS;
+                4: packed_word = version >= NATIVE_PVD ? PVD_SECTORS : DISC_SECTORS;
                 8: packed_word = 15;
                 12: packed_word = version == 3 ? 1 : 0;
                 default: begin
@@ -103,7 +128,9 @@ module cdi_pocket_disc_tb;
         end else begin
             sector = (position - HEADER_BYTES) / PACKED_BYTES;
             offset = (position - HEADER_BYTES) % PACKED_BYTES;
-            if (offset < SECTOR_BYTES) begin
+            if (sector == 16 && offset < SECTOR_BYTES && version >= NATIVE_PVD) begin
+                packed_word = pvd_word(offset, version);
+            end else if (offset < SECTOR_BYTES) begin
                 packed_word = file_word(sector * SECTOR_BYTES + offset, version);
             end else begin
                 offset = (offset - SECTOR_BYTES) / 2;
@@ -138,16 +165,19 @@ module cdi_pocket_disc_tb;
 
     // Emulate APF's delayed command acceptance and sticky completion.
     always @(posedge target_read) begin : apf
-        integer offset, length, written, version;
+        integer offset, length, written, version, packed_sectors, sectors_remaining;
         string text_data;
         reg [31:0] word_data;
-        bit cue_read;
+        bit cue_read, pvd_read;
         host_busy = 1;
         offset = target_offset;
         length = target_length;
         version = media_version;
         text_data = cue_text;
         cue_read = target_slot == 2 && text_data.len() != 0;
+        pvd_read = version >= NATIVE_PVD && offset == PVD_OFFSET && length == 600;
+        if (pvd_read)
+            pvd_requests = pvd_requests + 1;
         if (!cue_read)
             requests = requests + 1;
         if (cue_read && (length % 4 != 0 || offset + length > text_data.len()))
@@ -156,14 +186,16 @@ module cdi_pocket_disc_tb;
             length != (offset < 8 * SECTOR_BYTES ? 4 : 2) * SECTOR_BYTES ||
             offset + length > DISC_SECTORS * SECTOR_BYTES))
             $fatal(1, "Incorrect APF read, offset %0d length %0d", offset, length);
-        if (!cue_read && version >= 2 && (offset == 0 ? length != HEADER_BYTES :
+        packed_sectors = version >= NATIVE_PVD ? PVD_SECTORS : DISC_SECTORS;
+        sectors_remaining = packed_sectors - (offset - HEADER_BYTES) / PACKED_BYTES;
+        if (!cue_read && !pvd_read && version >= 2 && (offset == 0 ? length != HEADER_BYTES :
             offset < HEADER_BYTES || (offset - HEADER_BYTES) % (4 * PACKED_BYTES) != 0 ||
-            length != (offset < HEADER_BYTES + 8 * PACKED_BYTES ? 4 : 2) * PACKED_BYTES ||
-            offset + length > HEADER_BYTES + DISC_SECTORS * PACKED_BYTES))
+            length != (sectors_remaining >= 4 ? 4 : sectors_remaining) * PACKED_BYTES ||
+            offset + length > HEADER_BYTES + packed_sectors * PACKED_BYTES))
             $fatal(1, "Incorrect packed APF read, offset %0d length %0d", offset, length);
         repeat (10) @(negedge host_clk);
         target_done = 0;
-        written = short_transfer ? length - 4 : length;
+        written = (short_transfer || (pvd_read && version == SHORT_PVD)) ? length - 4 : length;
         short_transfer = 0;
         for (integer i = 0; i < written; i = i + 4) begin
             if (cue_read) begin
@@ -326,18 +358,40 @@ module cdi_pocket_disc_tb;
             $fatal(1, "Auto region disc did not mount");
     endtask
 
+    task automatic restart_player(input bit playable_expected);
+        @(negedge clk);
+        if (playable_disc_loaded != playable_expected)
+            $fatal(1, "Unexpected disc status before player restart");
+        run = 0;
+        reinsert_playable_disc = 1;
+        @(negedge clk);
+        reinsert_playable_disc = 0;
+        repeat (8) @(negedge clk);
+        if (mounted != playable_expected || mount || (playable_expected && !startup_disc_playable))
+            $fatal(1, "Unexpected tray state while the player is stopped");
+        run = 1;
+        if (!playable_expected)
+            tick();
+        @(negedge clk);
+        if (!mounted || (playable_expected && mount))
+            $fatal(1, "Unexpected tray state at player restart");
+    endtask
+
     initial begin
         #250000000;
         $fatal(1, "Timed out");
     end
 
     initial begin
-        bit boot_from_cue, boot_from_cdip, boot_from_iso;
+        bit boot_from_cue, boot_from_cdip, boot_from_iso, boot_from_pvd, boot_playable;
+        integer pvd_version;
         reg [31:0] boot_size;
         string track_filename, track_mode;
         boot_from_iso = $test$plusargs("STARTUP_ISO");
         boot_from_cue = boot_from_iso || $test$plusargs("STARTUP_CUE");
         boot_from_cdip = $test$plusargs("STARTUP_CDIP");
+        boot_from_pvd = $value$plusargs("STARTUP_PVD=%d", pvd_version);
+        boot_playable = boot_from_cue || (boot_from_pvd && (pvd_version == NATIVE_PVD || pvd_version == BRIDGE_PVD));
         boot_size = DISC_SECTORS * SECTOR_BYTES;
         // Pocket asks permission for the selected disc before publishing its
         // size at boot, even though the slot's file is loaded on demand.
@@ -368,6 +422,10 @@ module cdi_pocket_disc_tb;
             filename = "/Assets/cdi/common/Startup Audio (USA).cdip";
             media_version = 3;
             boot_size = PACKED_SIZE;
+        end else if (boot_from_pvd) begin
+            filename = "/Assets/cdi/common/Startup (USA).cdip";
+            media_version = pvd_version;
+            boot_size = PVD_IMAGE_SIZE;
         end
         bridge_write(32'hf8002030, 32'd2);
         bridge_write(32'hf8002034, boot_size);
@@ -387,25 +445,43 @@ module cdi_pocket_disc_tb;
         host_ready = 1;
         wait (initial_media_ready);
         @(negedge clk);
-        if (startup_cue != boot_from_cue || mounted != boot_from_cue || mount)
+        if (startup_disc_playable != boot_playable || mounted != boot_playable || mount)
             $fatal(1, "Initial media identification failed before player release");
         run = 1;
         if (boot_from_cue) begin
             @(negedge clk);
             if (!mounted || mount || !disc_prefers_ntsc || open_requests != 1)
                 $fatal(1, "Boot CUE was not available at player startup");
+            restart_player(1);
             jump(159);
             cache_idle();
             check_frame(9, 0, 80'h41010100000900000209);
             $display("PASS: startup CUE mounted before the first sector tick and read %s", track_filename);
             $finish;
         end
+        if (boot_from_pvd) begin
+            if (audio_disc || !disc_region_valid || pvd_requests != 1 || open_requests != 0)
+                $fatal(1, "CDIP descriptor probe interfered with mounting");
+            restart_player(boot_playable);
+            jump(32'hffff0000);
+            check_frame(-1, pvd_version, toc_payload(0, pvd_version));
+            media_version = 3;
+            filename = "/Assets/cdi/common/Audio.cdip";
+            reload(PACKED_SIZE);
+            check_auto_mount(0);
+            if (pvd_requests != 1 || !audio_disc)
+                $fatal(1, "Audio CDIP triggered another volume descriptor probe");
+            restart_player(0);
+            $display("PASS: CDIP descriptor fixture %0d, playable=%b, audio replacement", pvd_version, boot_playable);
+            $finish;
+        end
         tick();
         if (!mounted || !mount)
             $fatal(1, "Disc failed to mount");
         if (boot_from_cdip) begin
-            if (!audio_disc || disc_prefers_ntsc || open_requests != 0)
+            if (!audio_disc || disc_prefers_ntsc || open_requests != 0 || pvd_requests != 0)
                 $fatal(1, "Startup audio CDIP did not use the normal player path");
+            restart_player(0);
             jump(32'hffff0000);
             check_frame(-1, 3, toc_payload(0, 3));
             $display("PASS: startup audio CDIP uses the normal player path");
@@ -581,8 +657,11 @@ module cdi_pocket_disc_tb;
                     "    INDEX 01 00:00:00"};
         reload(cue_text.len());
         check_auto_mount(1);
-        if (open_requests != 1 || startup_cue)
+        if (open_requests != 1 || startup_disc_playable)
             $fatal(1, "Runtime CUE was not treated as a disc replacement");
+        restart_player(1);
+        if (open_requests != 1)
+            $fatal(1, "Restart reopened the CUE track");
         jump(159);
         cache_idle();
         check_frame(9, 1, 80'h41010100000900000209);
@@ -591,7 +670,7 @@ module cdi_pocket_disc_tb;
         reload(cue_text.len());
         repeat (2000) @(negedge clk);
         tick();
-        if (mounted || disc_region_valid || open_requests != 2)
+        if (mounted || disc_region_valid || playable_disc_loaded || open_requests != 2)
             $fatal(1, "CUE with a missing BIN mounted");
         open_error = 0;
 
@@ -632,7 +711,7 @@ module cdi_pocket_disc_tb;
         jump(150);
         cache_idle();
         check_frame(0, 1, 80'h41010100000000000200);
-        $display("PASS: raw and packed discs, TOC and Q CRC, cache, Auto region, direct CUE loading and eject");
+        $display("PASS: raw and packed discs, TOC and Q CRC, cache, Auto region, CUE reinsertion and eject");
         $finish;
     end
 endmodule
