@@ -7,8 +7,8 @@
             "description": "Philips CD-i Mono I with Digital Video Cartridge support",
             "author": "Retr0Spect2",
             "url": "",
-            "version": "0.5.2",
-            "date_release": "2026-12-05"
+            "version": "0.5.3-dev.11",
+            "date_release": "2026-12-06"
         },
         "framework": {
             "target_product": "Analogue Pocket",
@@ -27,7 +27,7 @@
             {
                 "name": "default",
                 "id": 0,
-                "filename": "cdi052.rbf_r"
+                "filename": "cdi053db.rbf_r"
             }
         ]
     }

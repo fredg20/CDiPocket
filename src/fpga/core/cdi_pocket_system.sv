@@ -121,6 +121,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire [1:0] region_mode_cdi;
     reg  region_ntsc_boot = 0;
     wire reset_action = bridge_wr && bridge_addr == 32'h14000004 && bridge_wr_data == 32'd1;
+    wire eject_action = host_reset_n && bridge_wr && bridge_addr == 32'h14000008 && bridge_wr_data == 32'd1;
     wire region_setting_changed = region_mode != region_mode_boot;
     reg reset_request_host = 0, reset_request_seen = 0;
     wire reset_request_cdi;
@@ -135,10 +136,10 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
 
     always @(posedge host_clk) begin
         // APF can write the same menu value repeatedly. Only a new
-        // region or an explicit Reset should restart a live player.
+        // region or an explicit player action should restart a live player.
         if (!host_reset_n || region_setting_changed)
             region_mode_boot <= region_mode;
-        if (host_reset_n && (reset_action || region_setting_changed))
+        if (host_reset_n && (reset_action || eject_action || region_setting_changed))
             reset_request_host <= !reset_request_host;
     end
 
@@ -204,17 +205,40 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
                       (!dvc_requested_cdi || dvc_ready);
     wire boot_error = bios_error || (!DVC_ROM_TEST && slave_error_cdi) || dvc_error;
     wire disc_prefers_ntsc, disc_region_valid;
+    wire cd_img_mounted;
+    wire [31:0] bios_crc;
+    // Magnavox CD-i 200 BIOS used by the Mono I release.
+    wire cdi200_play_rom = bios_ready && bios_crc == 32'hbe9a65b9;
+    wire initial_media_ready, startup_cue;
+    reg boot_media_seen = 0;
+    reg autoplay_allowed = 1;
+    wire play_direct = roms_ready && startup_cue && autoplay_allowed && cdi200_play_rom;
+    wire play_pending;
+    reg auto_region_locked = 0;
     reg [7:0] reset_ticks = 0;
-    wire auto_region_change = region_mode_cdi == 2 && disc_region_valid &&
+    wire auto_region_change = region_mode_cdi == 2 && !auto_region_locked && disc_region_valid &&
                               disc_prefers_ntsc != region_ntsc_boot;
     wire restart = host_restart || auto_region_change;
-    wire run = !PROBE_ONLY && reset_n_cdi && roms_ready && nvram_idle_cdi &&
-               !restart && reset_ticks == 0 && (!dvc_ready || mpeg_locked_cdi);
+    wire run = !PROBE_ONLY && reset_n_cdi && roms_ready && nvram_idle_cdi && boot_media_seen &&
+               !restart && reset_ticks == 0 && !play_pending && (!dvc_ready || mpeg_locked_cdi);
 
     // Hold the player in reset while the region setting settles. APF and
     // the NVRAM loader stay active so the selected disc can be remounted.
     always @(posedge clk30) begin
         reset_request_seen <= reset_request_cdi;
+        boot_media_seen <= initial_media_ready;
+        // The player can reset itself during startup. Keep the selected
+        // boot path until a Pocket reset, region change, or eject action.
+        if (!reset_n_cdi)
+            autoplay_allowed <= 1;
+        else if (host_restart)
+            autoplay_allowed <= 0;
+        // Select the Auto region on the first mount after a reset. A later
+        // disc swap must leave the player running, even if the filenames differ.
+        if (!reset_n_cdi || host_restart)
+            auto_region_locked <= 0;
+        else if (cd_img_mounted && disc_region_valid)
+            auto_region_locked <= 1;
         if (!reset_n_cdi || restart || reset_ticks != 0)
             region_ntsc_boot <= region_mode_cdi == 1 ||
                                 (region_mode_cdi == 2 && disc_region_valid && disc_prefers_ntsc);
@@ -236,7 +260,8 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     assign setup_done = SDRAM_TEST ? boot_done : slots_complete && assets_done && nvram_ready;
     // The APF can display the diagnostic even when the emulated CPUs stay in reset.
     assign running = host_reset_n;
-    assign slot_ok = bios_ok || slave_ok || nvram_slot_ok || dvc_ok ||
+    wire disc_slot_ok;
+    assign slot_ok = bios_ok || slave_ok || nvram_slot_ok || dvc_ok || disc_slot_ok ||
                      (dvc_slot_write && slot_size == 0);
 
     // The host sends the wall clock once, before Reset Exit. Keep it stable
@@ -253,14 +278,16 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .SLOT_ID(DVC_ROM_TEST ? 16'd5 : 16'd0),
         .BRIDGE_BASE(DVC_ROM_TEST ? 32'h16000000 : 32'h11000000),
         .PHYSICAL_BASE(DVC_ROM_TEST ? 25'h0480000 : 25'h0400000),
-        .ROM_BYTES(DVC_ROM_TEST ? 131072 : 524288)
+        .ROM_BYTES(DVC_ROM_TEST ? 131072 : 524288),
+        .PLAY_ROM(!PROBE_ONLY)
     ) bios (
         .host_clk(host_clk), .host_request(slot_request_write), .host_slot(slot_id),
         .host_size(slot_size), .host_ok(bios_ok), .host_complete(slots_complete),
         .bridge_addr(bridge_addr), .bridge_wr(bridge_wr), .bridge_data(bridge_wr_data),
         .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy || dvc_mem_selected), .refresh_due(refresh_due),
         .mem_data(mem_out), .mem_valid(mem_valid && !dvc_read_owner), .address(boot_addr), .write_word(boot_din),
-        .wr(boot_wr), .rd(boot_rd), .ready(bios_ready), .error(bios_error), .error_code(bios_error_code)
+        .wr(boot_wr), .rd(boot_rd), .ready(bios_ready), .error(bios_error), .error_code(bios_error_code),
+        .rom_crc(bios_crc), .play_direct, .play_selected(boot_media_seen), .play_pending
     );
 
     generate if (!PROBE_ONLY) begin : optional_dvc
@@ -273,7 +300,8 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
             .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy), .refresh_due,
             .mem_data(mem_out), .mem_valid(mem_valid && dvc_read_owner),
             .address(dvc_addr), .write_word(dvc_din), .wr(dvc_wr), .rd(dvc_rd),
-            .ready(dvc_ready), .error(dvc_error), .error_code()
+            .ready(dvc_ready), .error(dvc_error), .error_code(), .rom_crc(),
+            .play_direct(1'b0), .play_selected(1'b0), .play_pending()
         );
     end else begin : no_optional_dvc
         assign {dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr, dvc_addr, dvc_din} = '0;
@@ -301,9 +329,10 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire [31:0] cd_seek_lba;
     wire [15:0] cd_data;
     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
-    wire cd_stop_sector_delivery, cd_img_mount, cd_img_mounted, cd_audio_disc;
+    wire cd_stop_sector_delivery, cd_img_mount, cd_audio_disc;
     cdi_pocket_disc disc (
-        .host_clk, .host_ready(host_reset_n),
+        .host_clk, .host_ready(host_reset_n), .eject(eject_action),
+        .slot_request_write, .slot_id, .slot_write_ok(disc_slot_ok),
         .slots_complete, .slot_update, .slot_update_id, .slot_update_size,
         .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data(bridge_wr_data),
         .path_selected(disc_path_selected), .path_rd_data(disc_path_rd_data),
@@ -312,6 +341,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .clk(clk30), .run, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
+        .initial_media_ready, .startup_cue,
         .disc_prefers_ntsc, .disc_region_valid, .delivered(cd_sector_delivered)
     );
 
@@ -437,7 +467,8 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .cd_img_mount, .cd_img_mounted, .tray_is_closed(),
         .audio_left(audio_left), .audio_right(audio_right),
         .fail_not_enough_words(), .fail_too_much_data(),
-        .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1), .config_auto_play(1'b0),
+        .config_disable_cpu_starve(1'b0), .config_rgb888(1'b1),
+        .config_auto_play(startup_cue && autoplay_allowed),
         .config_disable_vmpeg(!dvc_ready), .config_crop_st(1'b0), .hps_rtc({9'b0, rtc_cdi})
     );
     end endgenerate

@@ -25,9 +25,9 @@
             {
                 "name": "CD-i Disc",
                 "id": 2,
-                "required": false,
+                "required": true,
                 "parameters": 9,
-                "extensions": ["cue", "bin", "cdip"],
+                "extensions": ["cue", "cdip"],
                 "deferload": true,
                 "address": "0x12000000"
             },
@@ -48,7 +48,7 @@
                 "id": 4,
                 "required": false,
                 "parameters": 8,
-                "extensions": ["bin"],
+                "extensions": ["bin", "iso"],
                 "deferload": true,
                 "address": "0x12000000"
             },

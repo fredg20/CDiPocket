@@ -5,6 +5,10 @@ module cdi_pocket_disc #(
 ) (
     input  wire        host_clk,
     input  wire        host_ready,
+    input  wire        eject,
+    input  wire        slot_request_write,
+    input  wire [15:0] slot_id,
+    output wire        slot_write_ok,
     input  wire        slots_complete,
     input  wire        slot_update,
     input  wire [15:0] slot_update_id,
@@ -33,6 +37,8 @@ module cdi_pocket_disc #(
     output reg         mount = 0,
     output reg         mounted = 0,
     output reg         audio_disc = 0,
+    output reg         initial_media_ready = 0,
+    output reg         startup_cue = 0,
     output reg         disc_prefers_ntsc = 0,
     output wire        disc_region_valid,
     output reg  [15:0] cd_data = 0,
@@ -53,6 +59,10 @@ module cdi_pocket_disc #(
     localparam HEADER_BYTES = 4096;
     localparam PACKED_REMAINDER = 1024;
     localparam MAX_IMAGE_BYTES = HEADER_BYTES + MAX_SECTORS * PACKED_BYTES + SECTOR_BYTES - 1;
+
+    // APF requests permission before registering a boot asset, even when
+    // deferload leaves the file on the card for later target reads.
+    assign slot_write_ok = slot_request_write && slot_id == SLOT;
 
     // Mirror the initial slot's size from APF's ID/size table. Runtime
     // replacements use 008A, including a replacement with the same size.
@@ -81,10 +91,14 @@ module cdi_pocket_disc #(
     reg packed_host = 0, audio_disc_host = 0, cue_host = 0;
     reg [8:0] toc_frames_host = 12;
     reg media_changed_host = 0, preparing_host = 0, ntsc_host = 0;
+    reg startup_published = 0, startup_is_cue = 0;
+    reg [18:0] published_sectors = 0;
+    reg [8:0] published_toc_frames = 12;
+    reg published_packed = 0, published_audio = 0, published_ntsc = 0;
     wire disc_updated = slot_update && slot_update_id == SLOT;
     wire initial_media = slots_complete && !initial_complete;
-    wire new_media = disc_updated || initial_media;
-    wire [31:0] media_size = disc_updated ? slot_update_size : initial_size;
+    wire new_media = eject || disc_updated || initial_media;
+    wire [31:0] media_size = eject ? 32'd0 : disc_updated ? slot_update_size : initial_size;
     wire [12:0] divide_trial = {remainder, dividend[31]};
     wire divide_bit = divide_trial >= SECTOR_BYTES;
     wire [12:0] divide_remainder = divide_bit ? divide_trial - SECTOR_BYTES : divide_trial;
@@ -105,9 +119,18 @@ module cdi_pocket_disc #(
     synch_3 request_sync(.i(request), .o(request_host), .clk(host_clk));
     reg response = 0;
     reg response_ok = 0;
-    wire response_core, media_changed;
+    wire response_core, host_ready_cdi;
     synch_3 response_sync(.i(response), .o(response_core), .clk(clk));
-    synch_3 media_sync(.i(media_changed_host), .o(media_changed), .clk(clk));
+    synch_3 ready_sync(.i(host_ready), .o(host_ready_cdi), .clk(clk));
+    // Both flags start clear, including the stages on the player clock.
+    // Data is latched on the host when it publishes the corresponding toggle.
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
+    reg [2:0] media_sync = 0, startup_sync = 0;
+    wire media_changed = media_sync[2];
+    always @(posedge clk) begin
+        media_sync <= {media_sync[1:0], media_changed_host};
+        startup_sync <= {startup_sync[1:0], startup_published};
+    end
 
     typedef enum logic [3:0] {
         HOST_IDLE, HOST_GETFILE_START, HOST_GETFILE_WAIT, HOST_PATH_WAIT,
@@ -198,6 +221,10 @@ module cdi_pocket_disc #(
         target_openfile <= 0;
         scan_path <= 0;
         parse_cue <= 0;
+        if (!host_ready) begin
+            startup_published <= 0;
+            startup_is_cue <= 0;
+        end
         if ((host_state == HOST_OPEN_WAIT || host_state == HOST_OPEN_SIZE) &&
             (bin_table_write || bin_slot_updated)) begin
             opened_size <= bin_table_write ? bridge_data : slot_update_size;
@@ -381,6 +408,15 @@ module cdi_pocket_disc #(
             end
             HOST_PUBLISH: begin
                 if (!media_queued && !new_media) begin
+                    if (!startup_published) begin
+                        startup_published <= 1;
+                        startup_is_cue <= cue_host && disc_sectors_host != 0;
+                    end
+                    published_sectors <= disc_sectors_host;
+                    published_toc_frames <= toc_frames_host;
+                    published_packed <= packed_host;
+                    published_audio <= audio_disc_host;
+                    published_ntsc <= ntsc_host;
                     media_changed_host <= !media_changed_host;
                     preparing_host <= 0;
                 end
@@ -395,6 +431,7 @@ module cdi_pocket_disc #(
     reg packed_disc = 0;
     reg [8:0] toc_frames = 12;
     reg [5:0] mount_ticks = 0;
+    reg hold_startup_disc = 0;
     reg [1:0] cache_valid = 0;
     reg [16:0] cache_group [0:1];
     reg filling = 0, discard_fill = 0, retry_wait = 0;
@@ -408,7 +445,8 @@ module cdi_pocket_disc #(
                       cache_group[wanted_group[0]] == wanted_group;
     wire [18:0] sectors_left = disc_sectors - {wanted_group, 2'b00};
     wire in_track = position >= FIRST_LBA && file_sector < disc_sectors;
-    wire media_pending = media_changed != seen_media;
+    wire media_pending = host_ready_cdi && startup_sync[2] && media_changed != seen_media;
+    wire starting_with_cue = !initial_media_ready && startup_is_cue;
     assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
     reg streaming = 0, frame_toc = 0, frame_packed = 0;
     reg [10:0] frame_word = 0;
@@ -419,23 +457,42 @@ module cdi_pocket_disc #(
 
     always @(posedge clk) begin
         mount <= 0;
-        if (media_pending) begin
+        // APF holds reset through asset loading. A declaration initializer
+        // alone can let synthesis reduce the one-way ready latch to a constant.
+        if (!host_ready_cdi) begin
+            initial_media_ready <= 0;
+            startup_cue <= 0;
+            seen_media <= 0;
+            mounted <= 0;
+            hold_startup_disc <= 0;
+            mount_ticks <= 0;
+        end else if (media_pending) begin
             seen_media <= media_changed;
-            disc_sectors <= disc_sectors_host;
-            packed_disc <= packed_host;
-            toc_frames <= toc_frames_host;
-            audio_disc <= audio_disc_host;
-            disc_prefers_ntsc <= ntsc_host;
+            // A CUE selected at boot starts with a closed tray and a disc
+            // already inside, before the SLAVE starts talking to the servo.
+            mounted <= starting_with_cue;
+            hold_startup_disc <= starting_with_cue;
+            if (!initial_media_ready) begin
+                initial_media_ready <= 1;
+                startup_cue <= startup_is_cue;
+            end
+            disc_sectors <= published_sectors;
+            packed_disc <= published_packed;
+            toc_frames <= published_toc_frames;
+            audio_disc <= published_audio;
+            disc_prefers_ntsc <= published_ntsc;
+            mount_ticks <= 0;
+        end else if (!hold_startup_disc && (preparing || !run)) begin
             mounted <= 0;
             mount_ticks <= 0;
-        end else if (!run || preparing) begin
-            mounted <= 0;
-            mount_ticks <= 0;
-        end else if (!mounted && disc_sectors != 0 && sector_tick) begin
-            mount_ticks <= mount_ticks + 1'b1;
-            if (mount_ticks == MOUNT_DELAY) begin
-                mounted <= 1;
-                mount <= 1;
+        end else if (run) begin
+            hold_startup_disc <= 0;
+            if (!mounted && disc_sectors != 0 && sector_tick) begin
+                mount_ticks <= mount_ticks + 1'b1;
+                if (mount_ticks == MOUNT_DELAY) begin
+                    mounted <= 1;
+                    mount <= 1;
+                end
             end
         end
 

@@ -65,6 +65,9 @@ module servo_hle (
 
     bit [14:0] mode_fault_cnt = 0;
     bit [14:0] perform_mode_fault;
+    bit disc_was_mounted = 0;
+    bit media_status_pending = 0;
+    wire disc_removed = disc_was_mounted && !cd_img_mounted;
 
     always_comb begin
         spi.miso = 8'hff;
@@ -102,7 +105,11 @@ module servo_hle (
             quirk_force_mode_fault <= 0;
             com_state <= IDLE;
             tray_state <= CLOSED;
+            disc_state <= cd_img_mounted ? (audio_cd_in_tray ? AUDIO : CDI) : NO_DISC;
+            disc_was_mounted <= cd_img_mounted;
+            media_status_pending <= 0;
         end else begin
+            disc_was_mounted <= cd_img_mounted;
             if (perform_mode_fault != 0) begin
                 mode_fault_cnt <= perform_mode_fault;
             end else if (mode_fault_cnt != 0) begin
@@ -136,12 +143,10 @@ module servo_hle (
                         endcase
                     end
 
-                    if (cd_img_mount) begin
-                        disc_state <= audio_cd_in_tray ? AUDIO : CDI;
+                    if (media_status_pending && !spi.write) begin
+                        media_status_pending <= 0;
                         com_state <= PROVIDE_B0_10;
-                        tray_state <= CLOSED;
                         quirk_force_mode_fault <= 1;
-                        $display("Update of disc state");
                     end
 
                 end
@@ -165,6 +170,14 @@ module servo_hle (
                 default: begin
                 end
             endcase
+
+            // Publish removal before insertion during a swap. If the slave
+            // is already exchanging status, notify it when SPI is idle again.
+            if (disc_removed || cd_img_mount) begin
+                disc_state <= cd_img_mount ? (audio_cd_in_tray ? AUDIO : CDI) : NO_DISC;
+                tray_state <= cd_img_mount ? CLOSED : OPEN;
+                media_status_pending <= 1;
+            end
         end
     end
 

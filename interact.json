@@ -12,17 +12,8 @@
                 "defaultval": 0,
                 "options": [
                     { "name": "PAL (50 Hz)", "value": 0 },
-                    { "name": "NTSC (60 Hz)", "value": 1 },
-                    { "name": "Auto", "value": 2 }
+                    { "name": "NTSC (60 Hz)", "value": 1 }
                 ]
-            },
-            {
-                "name": "Reset core",
-                "id": 2,
-                "type": "action",
-                "enabled": true,
-                "address": "0x14000004",
-                "value": 1
             }
         ],
         "messages": []

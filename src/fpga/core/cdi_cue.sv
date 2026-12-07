@@ -97,7 +97,7 @@ module cdi_cue (
                     end else if (start_quote) begin
                         quoted_name <= 1;
                     end else if (end_name) begin
-                        invalid <= name_empty || name_suffix != ".BIN";
+                        invalid <= name_empty || (name_suffix != ".BIN" && name_suffix != ".ISO");
                         phase <= quoted_name ? FILE_GAP : FILE_TYPE;
                     end else if (add_char) begin
                         invalid <= !name_char_ok;

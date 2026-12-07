@@ -12,6 +12,9 @@ module cdi_pocket_disc_tb;
     always #17 clk = !clk;
 
     reg slots_complete = 0, slot_update = 0, host_ready = 0;
+    reg slot_request_write = 0;
+    reg [15:0] slot_id = 0;
+    wire slot_write_ok;
     reg [15:0] slot_update_id = 2;
     reg [31:0] slot_update_size = 0;
     reg bridge_rd = 0, bridge_wr = 0;
@@ -22,9 +25,11 @@ module cdi_pocket_disc_tb;
     wire [31:0] target_offset, target_length;
     reg target_done = 1;
     reg [2:0] target_error = 0;
+    reg eject = 0;
     reg run = 0, sector_tick = 0, seek = 0, stop = 0;
     reg [31:0] seek_lba = 0;
     wire mount, mounted, audio_disc, cd_data_valid, delivered;
+    wire initial_media_ready, startup_cue;
     wire disc_prefers_ntsc, disc_region_valid;
     wire [15:0] cd_data;
     cdi_pocket_disc #(.MOUNT_DELAY(0)) dut (.*);
@@ -327,20 +332,85 @@ module cdi_pocket_disc_tb;
     end
 
     initial begin
+        bit boot_from_cue, boot_from_cdip, boot_from_iso;
+        reg [31:0] boot_size;
+        string track_filename, track_mode;
+        boot_from_iso = $test$plusargs("STARTUP_ISO");
+        boot_from_cue = boot_from_iso || $test$plusargs("STARTUP_CUE");
+        boot_from_cdip = $test$plusargs("STARTUP_CDIP");
+        boot_size = DISC_SECTORS * SECTOR_BYTES;
+        // Pocket asks permission for the selected disc before publishing its
+        // size at boot, even though the slot's file is loaded on demand.
+        @(negedge host_clk);
+        slot_request_write = 1;
+        slot_id = 2;
+        @(negedge host_clk);
+        if (!slot_write_ok)
+            $fatal(1, "Startup disc's deferred slot write was rejected");
+        slot_id = 1;
+        @(negedge host_clk);
+        if (slot_write_ok)
+            $fatal(1, "Disc accepted a write for another slot");
+        slot_request_write = 0;
+
         // Initial discovery uses the ID table and works at any table index.
+        if (boot_from_cue) begin
+            filename = "/Assets/cdi/common/Startup (USA).cue";
+            track_filename = boot_from_iso ? "Startup2 [!].iso" : "Startup.bin";
+            track_mode = boot_from_iso ? "MODE2/2352" : "CDI/2352";
+            expected_bin_path = {"/Assets/cdi/common/", track_filename};
+            cue_text = {"FILE \"", track_filename, "\" BINARY\r\n",
+                        "  TRACK 01 ", track_mode, "\r\n    INDEX 01 00:00:00\r\n"};
+            if (boot_from_iso)
+                cue_text = {"CATALOG 0000000000000\r\n", cue_text};
+            boot_size = cue_text.len();
+        end else if (boot_from_cdip) begin
+            filename = "/Assets/cdi/common/Startup Audio (USA).cdip";
+            media_version = 3;
+            boot_size = PACKED_SIZE;
+        end
         bridge_write(32'hf8002030, 32'd2);
-        bridge_write(32'hf8002034, DISC_SECTORS * SECTOR_BYTES);
+        bridge_write(32'hf8002034, boot_size);
         @(negedge host_clk);
         slots_complete = 1;
+        if (boot_from_cue) begin
+            // A stale notification while APF is still in reset must not
+            // consume the first media publication.
+            @(negedge clk);
+            force dut.media_changed = 1'b1;
+            repeat (3) @(negedge clk);
+            release dut.media_changed;
+        end
         repeat (100) @(negedge clk);
-        if (mounted || requests != 0 || path_requests != 0)
+        if (initial_media_ready || mounted || requests != 0 || path_requests != 0)
             $fatal(1, "Disc mounted while in reset");
         host_ready = 1;
-        repeat (100) @(negedge clk);
+        wait (initial_media_ready);
+        @(negedge clk);
+        if (startup_cue != boot_from_cue || mounted != boot_from_cue || mount)
+            $fatal(1, "Initial media identification failed before player release");
         run = 1;
+        if (boot_from_cue) begin
+            @(negedge clk);
+            if (!mounted || mount || !disc_prefers_ntsc || open_requests != 1)
+                $fatal(1, "Boot CUE was not available at player startup");
+            jump(159);
+            cache_idle();
+            check_frame(9, 0, 80'h41010100000900000209);
+            $display("PASS: startup CUE mounted before the first sector tick and read %s", track_filename);
+            $finish;
+        end
         tick();
         if (!mounted || !mount)
             $fatal(1, "Disc failed to mount");
+        if (boot_from_cdip) begin
+            if (!audio_disc || disc_prefers_ntsc || open_requests != 0)
+                $fatal(1, "Startup audio CDIP did not use the normal player path");
+            jump(32'hffff0000);
+            check_frame(-1, 3, toc_payload(0, 3));
+            $display("PASS: startup audio CDIP uses the normal player path");
+            $finish;
+        end
 
         jump(32'hffff0000);
         for (integer i = 0; i < 12; i = i + 1) begin
@@ -511,8 +581,8 @@ module cdi_pocket_disc_tb;
                     "    INDEX 01 00:00:00"};
         reload(cue_text.len());
         check_auto_mount(1);
-        if (open_requests != 1)
-            $fatal(1, "CUE opened the BIN an unexpected number of times");
+        if (open_requests != 1 || startup_cue)
+            $fatal(1, "Runtime CUE was not treated as a disc replacement");
         jump(159);
         cache_idle();
         check_frame(9, 1, 80'h41010100000900000209);
@@ -538,7 +608,31 @@ module cdi_pocket_disc_tb;
         check_auto_mount(0);
         if (open_requests != 2)
             $fatal(1, "BIN selected directly tried to open a referenced file");
-        $display("PASS: raw and packed discs, TOC and Q CRC, cache, Auto region and direct CUE loading");
+
+        // Eject with a read already in flight. The host can finish that read,
+        // but its data must not become visible or remount after a player reset.
+        jump(150);
+        wait (host_busy);
+        @(negedge host_clk);
+        eject = 1;
+        @(negedge host_clk);
+        eject = 0;
+        run = 0;
+        cache_idle();
+        run = 1;
+        tick();
+        jump(150);
+        tick();
+        repeat (300) @(negedge clk);
+        if (mounted || disc_region_valid || words != 0)
+            $fatal(1, "Ejected disc was still accessible after reset");
+
+        reload(DISC_SECTORS * SECTOR_BYTES);
+        check_auto_mount(0);
+        jump(150);
+        cache_idle();
+        check_frame(0, 1, 80'h41010100000000000200);
+        $display("PASS: raw and packed discs, TOC and Q CRC, cache, Auto region, direct CUE loading and eject");
         $finish;
     end
 endmodule

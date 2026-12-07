@@ -20,7 +20,7 @@
             },
             {
                 "width": 384,
-                "height": 560,
+                "height": 280,
                 "aspect_w": 4,
                 "aspect_h": 3,
                 "rotation": 0,
@@ -28,7 +28,7 @@
             },
             {
                 "width": 384,
-                "height": 480,
+                "height": 240,
                 "aspect_w": 4,
                 "aspect_h": 3,
                 "rotation": 0,

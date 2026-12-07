@@ -145,10 +145,11 @@ module cditop (
     // In that case, we want to go back to the shell.
     // Also, when booting fails, we also want to go back to shell
     bit last_reset_by_slave = 0;
+    wire autoplay_requested = cd_img_mounted && config_auto_play && !audio_cd_in_tray && !last_reset_by_slave;
 `ifdef CDI_POCKET_MONO
     wire playcdi_rom_activated = 1'b0;
 `else
-    wire playcdi_rom_activated = cd_img_mounted && config_auto_play && !audio_cd_in_tray && !last_reset_by_slave;
+    wire playcdi_rom_activated = autoplay_requested;
 `endif
 
     always_ff @(posedge clk30) begin
