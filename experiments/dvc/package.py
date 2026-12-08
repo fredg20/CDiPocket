@@ -8,8 +8,10 @@ from zipfile import ZipFile, ZIP_DEFLATED
 parser = argparse.ArgumentParser(description="Package a timed CD-i DVC build for openFPGA.")
 parser.add_argument("stage", type=Path)
 parser.add_argument("archive", type=Path)
+parser.add_argument("--rom-dir", type=Path, help="Include the boot ROMs from this directory")
 traces = parser.add_mutually_exclusive_group()
 traces.add_argument("--main", action="store_true", help="Package the primary CDi core")
+traces.add_argument("--per-disc", action="store_true", help="Package the same core under the CDiPerDisc name for testing")
 traces.add_argument("--trace", action="store_true")
 traces.add_argument("--trace-buffers", action="store_true")
 traces.add_argument("--dual-psram", action="store_true")
@@ -27,7 +29,11 @@ read_failure = options.read_failure or options.hardware_reconstruction
 profile = (options.trace_buffers or options.dual_psram or options.worker_cache or options.worker_motion
            or options.psram_burst or options.worker_idct or options.hardware_motion or read_failure)
 trace = options.trace or profile
-shortname = "CDi" if options.main else "CDiDVCCmd" if trace else "CDiDVC"
+main_profile = options.main or options.per_disc
+if main_profile:
+    shortname = "CDiPerDisc" if options.per_disc else "CDi"
+else:
+    shortname = "CDiDVCCmd" if trace else "CDiDVC"
 
 if "Fitter Status : Successful" not in (output / "ap_core.fit.summary").read_text():
     raise SystemExit("Quartus did not finish place and route.")
@@ -39,9 +45,11 @@ if not slacks or min(slacks) < 0:
 manifest = json.loads((repo / "core.json").read_text())
 metadata = manifest["core"]["metadata"]
 core_dir = f"Cores/{metadata['author']}.{shortname}"
-if options.main:
+if main_profile:
     description, version = metadata["description"], metadata["version"]
     rbf_name = manifest["core"]["cores"][0]["filename"]
+    if options.per_disc:
+        description = "Philips CD-i with a separate save for each launch disc"
 elif options.hardware_reconstruction:
     description, version, rbf_name = "CD-i DVC reconstruction", "0.3.7", "cdi_rec.rbf_r"
 elif options.read_failure:
@@ -68,12 +76,24 @@ metadata.update(shortname=shortname, description=description, version=version)
 assert len(rbf_name) <= 15
 manifest["core"]["cores"][0]["filename"] = rbf_name
 data = json.loads((repo / "data.json").read_text())
-if not options.main:
-    slots = data["data"]["data_slots"]
+slots = data["data"]["data_slots"]
+if not main_profile:
     dvc_slot = next(slot for slot in slots if slot["id"] == 5)
-    slots = [slot for slot in slots if slot["id"] not in (3, 5)]
+    # Volatile diagnostics reload the launch disc slot directly.
+    slots = sorted((slot for slot in slots if slot["id"] not in (3, 5, 6)), key=lambda slot: slot["id"])
+    disc = next(slot for slot in slots if slot["id"] == 2)
+    disc["parameters"] |= 1
     slots.insert(2, {**dvc_slot, "required": True})
     data["data"]["data_slots"] = slots
+roms = {}
+if options.rom_dir is not None:
+    for slot in slots:
+        if "rom" in slot["extensions"] and "filename" in slot:
+            name = slot["filename"]
+            payload = (options.rom_dir / name).read_bytes()
+            if len(payload) != slot["size_exact"]:
+                raise SystemExit(f"{name}: expected {slot['size_exact']} bytes, found {len(payload)}.")
+            roms[name] = payload
 bitstream = (output / "ap_core.rbf").read_bytes()
 assert bitstream
 reverse = bytes(int(f"{byte:08b}"[::-1], 2) for byte in range(256))
@@ -122,13 +142,23 @@ with ZipFile(archive, "x", ZIP_DEFLATED) as package:
     package.writestr(f"{core_dir}/core.json", json.dumps(manifest, indent=4) + "\n")
     package.writestr(f"{core_dir}/data.json", json.dumps(data, indent=4) + "\n")
     package.writestr(f"{core_dir}/{rbf_name}", bitstream.translate(reverse))
-    if options.main:
-        package.write(repo / "info.txt", f"{core_dir}/info.txt")
+    if main_profile:
+        main_info = repo / "info.txt"
+        if options.per_disc:
+            per_disc_info = main_info.read_text(encoding="utf-8").replace(
+                "CD-i Pocket\n", "CD-i Pocket - per-disc saves\n", 1
+            )
+            package.writestr(f"{core_dir}/info.txt", per_disc_info)
+        else:
+            package.write(main_info, f"{core_dir}/info.txt")
         package.write(repo / "dist/platforms/cdi.json", "Platforms/cdi.json")
+        package.write(repo / "src/fpga/cdi/LICENSE", f"{core_dir}/LICENSE.txt")
     else:
         package.writestr(f"{core_dir}/info.txt", info + "This prototype uses volatile NVRAM.\n")
     for name in ("audio.json", "input.json", "interact.json", "variants.json", "video.json"):
         package.write(repo / name, f"{core_dir}/{name}")
+    for name, payload in roms.items():
+        package.writestr(f"Assets/cdi/common/{name}", payload)
 with ZipFile(archive) as package:
     assert package.testzip() is None
     assert package.read(f"{core_dir}/{rbf_name}").translate(reverse) == bitstream

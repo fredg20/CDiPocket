@@ -1,91 +1,119 @@
-# Philips CDi pour Analogue Pocket
+# Philips CDi 1.0 pour Analogue Pocket
 
-Cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **0.5.3** ouvre le sélecteur de disques au lancement et prend en charge les images ISO brutes via leur CUE. [Notes de la version 0.5.3](dist/RELEASE-0.5.3.md) · [Releases GitHub](https://github.com/fredg20/CDiPocket/releases)
+**Philips CDi** est un cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **1.0** prend en charge la cartouche vidéo numérique (DVC), les CD audio, le démarrage automatique des jeux compatibles et les sauvegardes par disque. [Versions GitHub](https://github.com/fredg20/CDiPocket/releases)
 
 ## Installation
 
-1. Utiliser une Analogue Pocket équipée d’Analogue OS **2.3 ou plus récent**.
-2. Extraire `CDiPocket-0.5.3.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et apparaît sous **Philips CDi** dans openFPGA. Pour construire un paquet localement, suivre la section [Compilation](#compilation).
-3. Placer les images de disques dans `Assets/cdi/common/`, puis lancer **CDi** dans **Philips CDi**.
+1. Utilise une Analogue Pocket équipée d’**Analogue OS 2.3** ou d’une version plus récente.
+2. Extrais `CDiPocket-1.0.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et ses trois ROM dans `Assets/cdi/common/`.
+3. Place tes images de disques dans `Assets/cdi/common/`, puis ouvre **openFPGA → Philips CDi → CDi**. Choisis le fichier `.cue` ou `.cdip` dans le sélecteur de disques.
 
-`CDiPocket-0.5.3.zip` installe les trois ROM dans `Assets/cdi/common/`. À partir de la **0.5.4-dev.2**, les trois ROM sont obligatoires au lancement, y compris pour les jeux qui fonctionnent sans la cartouche vidéo. Pour un paquet compilé localement, placer ses ROM dans ce même dossier avec les noms et tailles suivants.
+Les trois ROM sont requises au lancement, y compris pour les jeux qui fonctionnent sans la cartouche vidéo. Pour un paquet compilé localement, place-les dans `Assets/cdi/common/`.
 
 | Fichier | Taille | Rôle |
 | --- | ---: | --- |
-| `boot0.rom` | 512 Kio | BIOS principal requis |
-| `boot1.rom` | 8 Kio | Firmware SLAVE requis |
-| `boot2.rom` | 128 Kio (131 072 octets) | Firmware de la cartouche vidéo DVC |
+| `boot0.rom` | 512 Kio | BIOS principal |
+| `boot1.rom` | 8 Kio | Firmware SLAVE |
+| `boot2.rom` | 128 Kio | Firmware de la cartouche vidéo DVC |
 
-Si la ROM DVC attendue manque, choisir `boot2.rom` dans le sélecteur de fichiers `.rom` de la Pocket. Le lancement reprend avec le disque déjà sélectionné. Avec le BIOS CD-i 200, un CUE compatible et **Autoplay** activé, le jeu démarre directement. Le message `File ID [5] size bad` indique que la ROM DVC a une taille incorrecte. Vérifier que `Assets/cdi/common/boot2.rom` fait exactement 131 072 octets.
+Si la Pocket demande un fichier `.rom` après la sélection du disque, choisis `boot2.rom` pour reprendre le lancement. Si elle affiche `File ID [5] size bad`, vérifie que ce fichier fait exactement **131 072 octets**.
 
-### Mise à jour depuis `Developer.CDi`
+### Mise à jour depuis une ancienne version
 
-Sauvegarder `Saves/cdi/common/nvram.sav`. Après avoir installé le nouveau paquet, déplacer les réglages et préréglages à conserver de `Developer.CDi` vers `Retr0Spect2.CDi` dans `Settings/` et `Presets/`, puis retirer l’ancien dossier `Cores/Developer.CDi` de la microSD. Le cœur continue d’utiliser la même sauvegarde partagée.
+Sauvegarde `Saves/cdi/common/` avant l’installation. Si ta version utilisait `nvram.sav`, consulte la [procédure de reprise](#sauvegardes-par-disque). Les fichiers `.nvr` déjà créés avec **CDiPerDisc** sont repris directement par **CDi**. Pour libérer la place occupée par le profil d’essai, retire `Cores/Retr0Spect2.CDiPerDisc` après avoir vérifié le chargement dans le cœur principal.
+
+Si tu viens de `Developer.CDi`, déplace les réglages et préréglages à conserver de `Developer.CDi` vers `Retr0Spect2.CDi` dans `Settings/` et `Presets/`, puis retire `Cores/Developer.CDi` de la microSD.
 
 ## Disques et réglages
 
-En **0.5.3**, sélectionner le disque à l’ouverture du cœur. Avec le BIOS CD-i 200, un jeu choisi par son CUE démarre directement. Pour un CDIP, utiliser le menu Philips une fois le disque chargé. En **0.5.2**, ouvrir le sélecteur de disques depuis **Core Settings → Load CD-i Disc**.
-
 | Format de disque | Chargement |
 | --- | --- |
-| CUE monopiste avec BIN | Sélectionner le CUE avec une piste `CDI/2352` ou `MODE2/2352` et `INDEX 01 00:00:00`. Placer le BIN à côté du CUE. La 0.5.2 permet aussi de sélectionner directement le BIN brut. |
-| CUE monopiste avec ISO brut | À partir de la 0.5.3, sélectionner le CUE qui référence l’ISO Mode 2 à secteurs de 2 352 octets. Garder les deux fichiers dans le même dossier. |
-| CUE multipiste avec un seul BIN | Convertir le CUE en CDIP. La lecture directe est en développement pour la 0.5.4-dev.6. Le banc couvre un BIN brut de 2 352 octets par secteur avec des pistes `CDI/2352`, `MODE2/2352` et `AUDIO`, ainsi que les `INDEX 00`, `INDEX 01` et les préintervalles audio `PREGAP`. |
-| CUE qui référence plusieurs fichiers | Convertir le CUE et les fichiers qu’il référence en CDIP, puis sélectionner le fichier `.cdip`. |
-| CD-i Ready | Convertir le CUE avec tous ses BIN. Le convertisseur préserve le premier `INDEX 00`, remet en clair les secteurs Mode 2 brouillés du jeu et conserve la table des pistes audio. Conversion vérifiée sur *Accelerator (Europe)*. |
+| CUE monopiste avec BIN ou ISO brut | Sélectionne le CUE. Il doit référencer une image à secteurs de 2 352 octets et déclarer une piste `CDI/2352` ou `MODE2/2352`. Place l’image à côté du CUE. |
+| CUE multipiste avec un seul BIN | Sélectionne le CUE et conserve son BIN brut dans le même dossier. Les pistes `CDI/2352`, `MODE2/2352` et `AUDIO` peuvent partager le fichier. Le cœur prend en compte les `INDEX 00`, `INDEX 01` et les préintervalles audio `PREGAP`. |
+| CDIP | Sélectionne directement le `.cdip`. Ce format prend en charge les titres CD-i, les disques mixtes et les CD audio. |
+| CUE qui référence plusieurs BIN | **Conversion en CDIP obligatoire.** Garde le CUE et ses BIN ensemble, puis convertis le CUE. |
+| CD-i Ready | **Conversion en CDIP obligatoire.** Le convertisseur préserve les données de jeu du premier `INDEX 00` et la table des pistes audio. |
 
-Dans le **Convertisseur CDIP** pour Windows, choisis le CUE, puis clique sur **Convertir**. Le CDIP est créé à côté du CUE par défaut. Tu peux choisir un autre emplacement, puis ouvrir son dossier depuis l’application. Pour lancer [l’interface depuis les sources](tools/cdip_converter.py), utilise Python 3.10 ou plus récent avec Tkinter.
+### Convertisseur CDIP
+
+Dans le **Convertisseur CDIP** pour Windows, choisis le CUE, puis clique sur **Convertir**. Le CDIP est créé à côté du CUE par défaut. Choisis ensuite ce CDIP sur la Pocket. L’interface et la ligne de commande utilisent Python **3.10 ou plus récent**. Pour l’interface graphique, Python doit aussi inclure Tkinter.
 
 ```powershell
 pythonw tools/cdip_converter.py
-```
-
-Le [convertisseur en ligne de commande](tools/cue_to_cdip.py) fonctionne aussi avec Python 3.10 ou plus récent.
-
-```sh
 python tools/cue_to_cdip.py "Mon disque.cue"
 ```
 
-- **Controls** permet de réassigner **Button 1**, **Button 2** et **Buttons 1 + 2**. Les boutons par défaut sont A, B et X. La croix de direction commande le pointeur.
-- **Video region** permet de choisir **PAL (50 Hz)** ou **NTSC (60 Hz)**. Le lecteur redémarre lors d’un changement de région. En **0.5.4-dev.4**, avec **Autoplay** coché, le cœur relance directement le jeu chargé depuis un CUE compatible dans la nouvelle région. Avec **Autoplay** décoché, le menu Philips s’ouvre avec le disque disponible.
-- À partir de la **0.5.4-dev.3**, **Autoplay** est activé par défaut. Décoche cette option dans **Core Settings** pour ouvrir le menu Philips avec le CUE sélectionné et lancer le jeu via **Play CD-i**. Le choix est mémorisé après **Quit**.
-- En **0.5.4-dev.5**, **Autoplay** lance aussi les CDIP dont le descripteur de volume déclare une application CD-i native ou CD Bridge. Ces titres redémarrent directement lors d’un changement de région. Les CD audio et les CDIP dont le titre n’est pas identifié passent par le lecteur Philips.
-- Pour écrire la NVRAM sur la carte, enregistrer dans le jeu puis choisir **Quit** dans le menu Pocket.
+### Core Settings
 
-Pour changer de disque pendant une partie, utiliser **Load CD-i Disc**. Le lecteur signale le retrait et l’insertion au programme en cours. Le remplacement conserve le réglage vidéo sélectionné.
+- **Autoplay** est coché par défaut. Avec le BIOS CD-i 200, les jeux compatibles se lancent directement depuis leur CUE ou CDIP. Les CD audio s’ouvrent dans le lecteur Philips. Décoche **Autoplay** pour choisir **Play CD-i** au menu Philips. Le réglage est mémorisé après **Quit**.
+- **Video region** permet de choisir **PAL (50 Hz)** ou **NTSC (60 Hz)**. Le changement de région redémarre le lecteur. Avec **Autoplay** coché, le cœur relance le jeu compatible déjà chargé.
+- **Controls** permet de réassigner **Button 1**, **Button 2** et **Buttons 1 + 2**, associés par défaut à A, B et X. La croix commande le pointeur. Sur le Dock, le stick gauche d’une manette compatible commande aussi le pointeur.
+- **Load CD-i Disc** remplace le disque pendant la partie. Le lecteur signale le retrait et l’insertion au programme en cours et conserve la région sélectionnée.
 
-## Essais sur la Pocket
+## Sauvegardes par disque
 
-- **0.5.4-dev.5**. *Accelerator (Europe)*, converti de CD-i Ready en CDIP, démarre directement en **PAL (50 Hz)** avec **Autoplay**. La première course se joue avec la musique.
-- **0.5.3**. Le chargement CUE/ISO a été confirmé avec *Tetris (1992)(Philips)(EU-US)[!]* et un deuxième jeu sur le bitstream de la 0.5.3-dev.11 repris dans cette version.
-- **0.5.3-dev.10**. Le CUE/BIN de *Tetris (USA, Europe)* a lancé le jeu directement en **NTSC (60 Hz)**.
-- **0.5.2**. Les mires DVC NTSC et PAL atteignent leur fin normale avec une image et un son continus, y compris après un démarrage à froid en PAL. La lecture, le saut de piste et l’arrêt fonctionnent sur un CD audio et sur un disque mixte vidéo et CD audio au format CDIP. La sauvegarde de *Link – The Faces of Evil* se recharge après **Quit** et relance, ainsi qu’après le passage d’**Auto** à **PAL (50 Hz)**.
-- **Prototype DVC 0.3.15**. Plusieurs scènes de *Space Ace* ont été vérifiées, y compris un nouvel essai après un échec.
+Enregistre la partie dans le jeu, puis choisis **Quit** dans le menu Pocket. Le cœur écrit un fichier `.nvr` de **8 192 octets** qui reprend le nom et le sous-dossier du CUE ou du CDIP choisi au lancement. Par exemple, la sauvegarde de `Assets/cdi/common/Tetris/Tetris.cue` se trouve dans `Saves/cdi/common/Tetris/Tetris.nvr`.
 
-## Compilation
+Avec **Load CD-i Disc**, la session conserve la sauvegarde du disque de lancement. Fais **Quit** avant de lancer un autre jeu avec sa propre sauvegarde.
 
-Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utiliser **Quartus Prime Lite 25.1std** et Python 3.10 ou plus récent. Depuis la racine du projet, lancer Quartus sous PowerShell avec `quartus_sh` dans le `PATH`.
+Pour reprendre une partie issue de l’ancienne mémoire partagée, garde `Saves/cdi/common/nvram.sav` comme copie d’origine et copie ses 8 Kio vers le chemin `.nvr` du jeu. Si un `.nvr` existe déjà, conserve une copie des deux fichiers avant de choisir celui à charger.
+
+### Échanger une sauvegarde avec MiSTer ou MAME
+
+Les trois systèmes utilisent une NVRAM brute de **8 192 octets**. Copie le fichier sous le nom attendu par le système de destination, avec le cœur ou l’émulateur fermé et après avoir sauvegardé son fichier existant.
+
+| Destination | Nom et emplacement |
+| --- | --- |
+| **Pocket · CDi 1.0** | `Saves/cdi/common/Mon jeu.nvr` pour `Assets/cdi/common/Mon jeu.cue`. Reproduis les sous-dossiers du disque. |
+| **MiSTer · CD-i** | Fichier associé à l’image dans le dossier des sauvegardes de MiSTer, par exemple `Mon jeu.cue.sav`. Ouvre le menu OSD après avoir enregistré dans le jeu. |
+| **MAME · cdimono1** | `nvram/cdimono1/mk48t08` dans le répertoire NVRAM de MAME. Quitte l’émulateur pour écrire ce fichier partagé. |
+
+L’aller-retour Pocket–MAME a été vérifié en jeu avec les scores de Tetris. La compatibilité du format MiSTer a été vérifiée en simulation. [Stockage NVRAM MiSTer](https://github.com/MiSTer-devel/CDi_MiSTer/blob/main/README.md#nvram-storage) · [Puce Timekeeper dans MAME](https://github.com/mamedev/mame/blob/master/src/devices/machine/timekpr.cpp#L445)
+
+### Si un disque ne se charge pas
+
+Ouvre **Core Settings → Disc status** et lis le statut sélectionné. L’entrée est accessible pour tous les statuts, y compris **No error**. L’accessibilité est définie dans le manifeste openFPGA, tandis que le cœur actualise la valeur affichée. [Documentation Analogue](https://www.analogue.co/developer/docs/openfpga/core-definition-files/interact-json)
+
+| Statut | Action |
+| --- | --- |
+| **No error** | Le cœur ne signale aucun problème de lecture ou de chargement. |
+| **BIN or ISO missing** | Place l’image référencée par la ligne `FILE` à côté du CUE et vérifie son nom. |
+| **Invalid CUE** | Vérifie les lignes `FILE`, `TRACK` et `INDEX` et la position des pistes dans l’image. |
+| **Unsupported format** | Vérifie le format. Utilise le convertisseur pour les CD-i Ready et les CUE à plusieurs BIN. |
+| **Disc read error** | Recharge le disque. Si l’erreur revient, recopie l’image sur la microSD et réessaie. |
+
+Un chargement réussi via **Load CD-i Disc** ramène le statut à **No error**.
+
+## Validation sur la Pocket
+
+La version 1.0 utilise le bitstream validé dans le cœur principal **CDi 0.5.4-dev.10**. Les essais de développement sur Pocket ont couvert les fonctions suivantes.
+
+- Démarrage des CUE/BIN et CUE/ISO, lecture des CUE à BIN unique multipistes et des CD audio et échange de CDIP.
+- Lecture vidéo et audio des mires DVC jusqu’à leur fin en PAL et NTSC et jeu sur plusieurs scènes de *Space Ace*. Démarrage d’*Accelerator (Europe)* après conversion CD-i Ready.
+- Passage progressif–entrelacé en mode portable et sur le Dock, ainsi que contrôle du pointeur au stick sur le Dock.
+- Reprise d’une sauvegarde par disque de Tetris et écriture du fichier du disque de lancement après un échange.
+
+## Compilation et fichiers de distribution
+
+- `CDiPocket-1.0.zip` contient le cœur openFPGA et les trois ROM.
+- `CDiPocket-1.0-sources.zip` contient le projet Quartus, les sources des firmwares MPEG, le convertisseur CDIP, les bancs de simulation et les licences.
+- `SHA256SUMS.txt`, fourni avec la version, contient les empreintes des archives.
+
+Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utilise **Quartus Prime Lite 25.1std** et Python **3.10 ou plus récent**. Depuis la racine des sources, lance les commandes suivantes avec `quartus_sh` dans le `PATH`.
 
 ```powershell
 Push-Location src/fpga
 quartus_sh --flow compile ap_core
 Pop-Location
+python experiments/dvc/package.py src dist/CDiPocket-1.0-local.zip --main --rom-dir 'C:\chemin\vers\les-ROM'
 ```
 
-Après une compilation réussie, créer le ZIP openFPGA avec la version déclarée dans `core.json`.
-
-```powershell
-$cdiVersion = (Get-Content core.json -Raw | ConvertFrom-Json).core.metadata.version
-python experiments/dvc/package.py src "dist/CDiPocket-$cdiVersion-local.zip" --main
-```
-
-Le paquetage vérifie le placement et les marges TimeQuest avant de créer le ZIP openFPGA. L’archive `CDiPocket-0.5.3-sources.zip` contient les sources des firmwares MPEG et la procédure pour les régénérer. Les mesures de lecture et les diagnostics figurent dans le [journal de développement du DVC](experiments/dvc/README.md).
+Le paquetage vérifie le placement et les marges TimeQuest. Le dossier passé à `--rom-dir` contient les trois fichiers `boot0.rom`, `boot1.rom` et `boot2.rom`. Les fichiers `.mem` nécessaires à Quartus sont fournis. L’archive des sources contient aussi les instructions pour régénérer les firmwares MPEG. [Journal de développement du DVC](experiments/dvc/README.md)
 
 ## Crédits et licences
 
-**Retr0Spect2** a créé ce port avec **Codex**, qui l’a assisté dans le développement, les essais sur Pocket et la préparation des releases.
+**Retr0Spect2** a créé ce port avec **Codex**, qui l’a assisté dans le développement, les essais sur Pocket et la préparation des versions.
 
 Le port utilise les sources de [CD-i MiSTer](https://github.com/MiSTer-devel/CDi_MiSTer/tree/56857f5a20f3acc73ee18066319fe7ad418f9905) et le [modèle openFPGA d’Analogue](https://github.com/open-fpga/core-template). Les licences des composants CD-i figurent dans [le cœur Mono I](src/fpga/cdi/LICENSE) et [les sources MPEG](src/rtl/LICENSE). Le contrôleur PSRAM d’Adam Gastineau conserve sa [notice MIT](src/fpga/core/psram.sv).
 
 Le cœur intègre le module de démarrage OS-9 `playcdi` de CD-i Fan, distribué sous licence LGPL 2.0 ou ultérieure. [Source de playcdi](https://github.com/MiSTer-devel/CDi_MiSTer/blob/56857f5a20f3acc73ee18066319fe7ad418f9905/mem/playcdi.s)
-

@@ -1,11 +1,10 @@
-// A raw BIN carries one MODE2 track unless its CUE provides a track table.
-// A .cdip image also carries the Q subchannel and the TOC frames.
+// A CUE describes the tracks in one raw BIN or ISO.
+// A CDIP image also carries the Q subchannel and the TOC frames.
 module cdi_pocket_disc #(
     parameter [5:0] MOUNT_DELAY = 30
 ) (
     input  wire        host_clk,
     input  wire        host_ready,
-    input  wire        eject,
     input  wire        slot_request_write,
     input  wire [15:0] slot_id,
     output wire        slot_write_ok,
@@ -27,6 +26,7 @@ module cdi_pocket_disc #(
     output reg  [31:0] target_length = 0,
     input  wire        target_done,
     input  wire [2:0]  target_error,
+    output reg  [2:0]  disc_error = 0,
 
     input  wire        clk,
     input  wire        run,
@@ -49,6 +49,7 @@ module cdi_pocket_disc #(
 );
     localparam [15:0] SLOT = 2;
     localparam [15:0] CUE_BIN_SLOT = 4;
+    localparam [15:0] SWAP_SLOT = 6;
     localparam MAX_CUE_BYTES = 4096;
     localparam [31:0] BUFFER_ADDR = 32'h12000000;
     localparam SECTOR_BYTES = 2352;
@@ -59,7 +60,6 @@ module cdi_pocket_disc #(
     localparam MAX_SECTORS = 100 * 60 * 75 - FIRST_LBA - 1;
     localparam PACKED_BYTES = SECTOR_BYTES + 24;
     localparam HEADER_BYTES = 4096;
-    localparam PACKED_REMAINDER = 1024;
     localparam MAX_IMAGE_BYTES = HEADER_BYTES + MAX_SECTORS * PACKED_BYTES + SECTOR_BYTES - 1;
     // The primary volume descriptor starts at logical sector 16. Read
     // through the first byte of its application identifier (24 + 574).
@@ -87,12 +87,13 @@ module cdi_pocket_disc #(
         initial_complete <= slots_complete;
     end
 
-    // A nonzero remainder distinguishes the packed format from a raw BIN.
+    // Divide the CUE payload size by the raw sector size to validate the track indexes.
     reg [31:0] dividend = 0;
     reg [11:0] remainder = 0;
     reg [5:0] divide_left = 0;
     reg [31:0] queued_size = 0, image_size = 0;
     reg media_queued = 0;
+    reg queued_swap = 0, selected_swap = 0;
     reg [18:0] disc_sectors_host = 0;
     reg packed_host = 0, audio_disc_host = 0, cue_host = 0;
     reg [8:0] toc_frames_host = 12;
@@ -102,11 +103,13 @@ module cdi_pocket_disc #(
     reg [18:0] published_file_sectors = 0;
     reg [6:0] published_cue_tracks = 0;
     reg [8:0] published_toc_frames = 12;
-    reg published_packed = 0, published_audio = 0, published_ntsc = 0;
-    wire disc_updated = slot_update && slot_update_id == SLOT;
+    reg published_audio = 0, published_ntsc = 0;
+    wire disc_updated = slot_update && (slot_update_id == SLOT || slot_update_id == SWAP_SLOT);
+    // The per-disc profile keeps the launch slot fixed for APF save naming.
+    wire [15:0] selected_slot = selected_swap ? SWAP_SLOT : SLOT;
     wire initial_media = slots_complete && !initial_complete;
-    wire new_media = eject || disc_updated || initial_media;
-    wire [31:0] media_size = eject ? 32'd0 : disc_updated ? slot_update_size : initial_size;
+    wire new_media = disc_updated || initial_media;
+    wire [31:0] media_size = disc_updated ? slot_update_size : initial_size;
     wire [12:0] divide_trial = {remainder, dividend[31]};
     wire divide_bit = divide_trial >= SECTOR_BYTES;
     wire [12:0] divide_remainder = divide_bit ? divide_trial - SECTOR_BYTES : divide_trial;
@@ -145,9 +148,13 @@ module cdi_pocket_disc #(
     typedef enum logic [3:0] {
         HOST_IDLE, HOST_GETFILE_START, HOST_GETFILE_WAIT, HOST_PATH_WAIT,
         HOST_START, HOST_BUSY, HOST_CUE_WAIT, HOST_OPEN_START, HOST_OPEN_WAIT,
-        HOST_OPEN_SIZE, HOST_CLASSIFY, HOST_DIVIDE, HOST_PUBLISH
+        HOST_OPEN_SIZE, HOST_CDIP_HEADER, HOST_DIVIDE, HOST_PUBLISH
     } host_state_t;
     host_state_t host_state = HOST_IDLE;
+
+    // Read back through the Disc status item in Core Settings.
+    localparam [2:0] DISC_OK = 3'd0, DISC_FILE_MISSING = 3'd1, DISC_BAD_CUE = 3'd2,
+                     DISC_UNSUPPORTED = 3'd3, DISC_READ_FAILED = 3'd4;
     typedef enum logic [2:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL, READ_PVD} read_kind_t;
     read_kind_t read_kind = READ_SECTORS;
     reg done_cleared = 0;
@@ -162,7 +169,7 @@ module cdi_pocket_disc #(
     reg scan_path = 0, parse_cue = 0;
     wire path_done, path_ntsc, path_is_cue;
     wire [7:0] directory_length, append_index, append_data;
-    wire append_byte, cue_done, cue_valid;
+    wire append_byte, cue_done, cue_valid, cue_unsupported;
     cdi_disc_path path (
         .clk(host_clk), .clear(target_getfile), .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data,
         .scan(scan_path), .append_byte, .append_index, .append_data,
@@ -192,7 +199,7 @@ module cdi_pocket_disc #(
         .track_write(cue_track_write), .track_address(cue_track_address), .track_record(cue_track_record),
         .track_count(cue_track_count), .gap_sectors(cue_gap_sectors), .last_index1(cue_last_index1),
         .has_data(cue_has_data), .first_track_data(cue_first_track_data),
-        .done(cue_done), .valid(cue_valid)
+        .done(cue_done), .valid(cue_valid), .unsupported(cue_unsupported)
     );
 
     reg [31:0] opened_size = 0;
@@ -279,12 +286,15 @@ module cdi_pocket_disc #(
             preparing_host <= 1;
             media_queued <= 1;
             queued_size <= media_size;
+            queued_swap <= disc_updated && slot_update_id == SWAP_SLOT;
         end
         case (host_state)
             HOST_IDLE: if (!new_media && host_ready) begin
                 if (media_queued) begin
                     media_queued <= 0;
+                    disc_error <= DISC_OK;
                     image_size <= queued_size;
+                    selected_swap <= queued_swap;
                     response <= request_host;
                     response_ok <= 0;
                     disc_sectors_host <= 0;
@@ -296,7 +306,7 @@ module cdi_pocket_disc #(
                     ntsc_host <= 0;
                     host_state <= queued_size == 0 ? HOST_PUBLISH : HOST_GETFILE_START;
                 end else if (request_host != response) begin
-                    target_slot <= cue_host ? CUE_BIN_SLOT : SLOT;
+                    target_slot <= cue_host ? CUE_BIN_SLOT : selected_slot;
                     target_offset <= {1'b0, cache_group_offset} + (packed_host ? HEADER_BYTES : 0);
                     target_length <= packed_host ? request_sectors * PACKED_BYTES : request_sectors * SECTOR_BYTES;
                     words_received <= 0;
@@ -305,7 +315,7 @@ module cdi_pocket_disc #(
                 end
             end
             HOST_GETFILE_START: begin
-                target_slot <= SLOT;
+                target_slot <= selected_slot;
                 target_getfile <= 1;
                 done_cleared <= 0;
                 host_state <= HOST_GETFILE_WAIT;
@@ -317,7 +327,7 @@ module cdi_pocket_disc #(
                     if (media_queued || new_media)
                         host_state <= HOST_IDLE;
                     else if (target_error != 0)
-                        host_state <= HOST_CLASSIFY;
+                        host_state <= HOST_CDIP_HEADER;
                     else begin
                         scan_path <= 1;
                         host_state <= HOST_PATH_WAIT;
@@ -329,10 +339,11 @@ module cdi_pocket_disc #(
                 if (media_queued || new_media)
                     host_state <= HOST_IDLE;
                 else if (!path_is_cue)
-                    host_state <= HOST_CLASSIFY;
-                else if (image_size < 4 || image_size > MAX_CUE_BYTES)
+                    host_state <= HOST_CDIP_HEADER;
+                else if (image_size < 4 || image_size > MAX_CUE_BYTES) begin
+                    disc_error <= image_size < 4 ? DISC_BAD_CUE : DISC_UNSUPPORTED;
                     host_state <= HOST_PUBLISH;
-                else begin
+                end else begin
                     target_offset <= 0;
                     target_length <= {image_size[31:2], 2'b00};
                     words_received <= 0;
@@ -340,11 +351,20 @@ module cdi_pocket_disc #(
                     host_state <= HOST_START;
                 end
             end
-            HOST_CLASSIFY: begin
-                dividend <= image_size <= MAX_IMAGE_BYTES ? image_size : 0;
-                remainder <= 0;
-                divide_left <= 32;
-                host_state <= HOST_DIVIDE;
+            HOST_CDIP_HEADER: begin
+                if (media_queued || new_media)
+                    host_state <= HOST_IDLE;
+                else if (image_size < HEADER_BYTES + PACKED_BYTES) begin
+                    disc_error <= DISC_UNSUPPORTED;
+                    host_state <= HOST_PUBLISH;
+                end else begin
+                    target_slot <= selected_slot;
+                    read_kind <= READ_HEADER;
+                    target_offset <= 0;
+                    target_length <= HEADER_BYTES;
+                    words_received <= 0;
+                    host_state <= HOST_START;
+                end
             end
             HOST_DIVIDE: if (new_media) begin
                 host_state <= HOST_IDLE;
@@ -353,28 +373,21 @@ module cdi_pocket_disc #(
                 remainder <= divide_remainder[11:0];
                 divide_left <= divide_left - 1'b1;
                 if (divide_left == 1) begin
-                    if (!cue_host && divide_remainder == PACKED_REMAINDER && image_size >= HEADER_BYTES + PACKED_BYTES) begin
-                        target_slot <= SLOT;
-                        read_kind <= READ_HEADER;
-                        target_offset <= 0;
-                        target_length <= HEADER_BYTES;
-                        words_received <= 0;
-                        host_state <= HOST_START;
-                    end else if (cue_host) begin
-                        if (divide_remainder == 0 && divide_next[31:19] == 0 &&
-                            divide_next[18:0] > cue_last_index1 && cue_sectors_total <= 20'(MAX_SECTORS)) begin
-                            disc_sectors_host <= cue_sectors_total[18:0];
-                            published_file_sectors <= divide_next[18:0];
-                            toc_frames_host <= 9'(cue_track_count) * 9'd3 + 9'd9;
-                            audio_disc_host <= !cue_has_data;
-                            if (!cue_has_data)
-                                ntsc_host <= 0;
-                        end
-                        host_state <= HOST_PUBLISH;
+                    if (divide_remainder == 0 && divide_next[31:19] == 0 &&
+                        divide_next[18:0] > cue_last_index1 && cue_sectors_total <= 20'(MAX_SECTORS)) begin
+                        disc_sectors_host <= cue_sectors_total[18:0];
+                        published_file_sectors <= divide_next[18:0];
+                        toc_frames_host <= 9'(cue_track_count) * 9'd3 + 9'd9;
+                        audio_disc_host <= !cue_has_data;
+                        if (!cue_has_data)
+                            ntsc_host <= 0;
+                    end else if (divide_remainder == 0 && divide_next <= MAX_SECTORS &&
+                                 cue_sectors_total <= 20'(MAX_SECTORS)) begin
+                        disc_error <= DISC_BAD_CUE;
                     end else begin
-                        disc_sectors_host <= divide_remainder == 0 && divide_next <= MAX_SECTORS ? divide_next[18:0] : 19'd0;
-                        host_state <= HOST_PUBLISH;
+                        disc_error <= DISC_UNSUPPORTED;
                     end
+                    host_state <= HOST_PUBLISH;
                 end
             end
             HOST_START: begin
@@ -389,6 +402,8 @@ module cdi_pocket_disc #(
                     done_cleared <= 1;
                 if (target_done && done_cleared) begin
                     host_state <= HOST_IDLE;
+                    if (!media_queued && !new_media && !transfer_ok)
+                        disc_error <= DISC_READ_FAILED;
                     if (read_kind == READ_SECTORS) begin
                         response_ok <= transfer_ok && !media_queued && !new_media;
                         response <= request_host;
@@ -409,6 +424,8 @@ module cdi_pocket_disc #(
                                     words_received <= 0;
                                     host_state <= HOST_START;
                                 end
+                            end else if (transfer_ok) begin
+                                disc_error <= DISC_UNSUPPORTED;
                             end
                         end else if (read_kind == READ_PVD) begin
                             pvd_read_ok <= transfer_ok;
@@ -430,8 +447,12 @@ module cdi_pocket_disc #(
             HOST_CUE_WAIT: if (cue_done) begin
                 if (media_queued || new_media)
                     host_state <= HOST_IDLE;
-                else
-                    host_state <= cue_valid ? HOST_OPEN_START : HOST_PUBLISH;
+                else if (cue_valid)
+                    host_state <= HOST_OPEN_START;
+                else begin
+                    disc_error <= cue_unsupported ? DISC_UNSUPPORTED : DISC_BAD_CUE;
+                    host_state <= HOST_PUBLISH;
+                end
             end
             HOST_OPEN_START: begin
                 if (new_media)
@@ -450,9 +471,14 @@ module cdi_pocket_disc #(
                 if (target_done && done_cleared) begin
                     if (media_queued || new_media)
                         host_state <= HOST_IDLE;
-                    else if (target_error != 0)
+                    else if (target_error != 0) begin
+                        case (target_error)
+                            3'd3: disc_error <= DISC_FILE_MISSING;
+                            3'd4: disc_error <= DISC_BAD_CUE;
+                            default: disc_error <= DISC_READ_FAILED;
+                        endcase
                         host_state <= HOST_PUBLISH;
-                    else begin
+                    end else begin
                         size_wait_ticks <= 0;
                         host_state <= HOST_OPEN_SIZE;
                     end
@@ -462,10 +488,13 @@ module cdi_pocket_disc #(
                 if (media_queued || new_media)
                     host_state <= HOST_IDLE;
                 else if (opened_size_seen) begin
-                    image_size <= opened_size;
                     cue_host <= 1;
-                    host_state <= HOST_CLASSIFY;
+                    dividend <= opened_size <= MAX_IMAGE_BYTES ? opened_size : 0;
+                    remainder <= 0;
+                    divide_left <= 32;
+                    host_state <= HOST_DIVIDE;
                 end else if (&size_wait_ticks) begin
+                    disc_error <= DISC_READ_FAILED;
                     host_state <= HOST_PUBLISH;
                 end else begin
                     size_wait_ticks <= size_wait_ticks + 1'b1;
@@ -480,7 +509,6 @@ module cdi_pocket_disc #(
                         published_file_sectors <= disc_sectors_host;
                     published_cue_tracks <= cue_host ? cue_track_count : 7'd0;
                     published_toc_frames <= toc_frames_host;
-                    published_packed <= packed_host;
                     published_audio <= audio_disc_host;
                     published_ntsc <= ntsc_host;
                     media_changed_host <= !media_changed_host;
@@ -495,7 +523,6 @@ module cdi_pocket_disc #(
     reg seen_media = 0;
     reg [18:0] disc_sectors = 0, file_sectors = 0;
     reg [6:0] cue_tracks = 0;
-    reg packed_disc = 0;
     reg [8:0] toc_frames = 12;
     reg [5:0] mount_ticks = 0;
     reg hold_startup_disc = 0, disc_playable = 0;
@@ -628,7 +655,6 @@ module cdi_pocket_disc #(
             disc_sectors <= published_sectors;
             file_sectors <= published_file_sectors;
             cue_tracks <= published_cue_tracks;
-            packed_disc <= published_packed;
             toc_frames <= published_toc_frames;
             audio_disc <= published_audio;
             disc_prefers_ntsc <= published_ntsc;
@@ -738,49 +764,32 @@ module cdi_pocket_disc #(
                               (cue_q_flags[0] ? 8'h20 : 8'h00);
     wire msf_minutes_left = msf_left >= 19'd4500;
     wire [18:0] msf_step = msf_minutes_left ? 19'd4500 : 19'd75;
-    wire [18:0] toc_absolute_sector = (cue_disc && cue_toc_track ? scanned_index1 : disc_sectors) + FIRST_LBA;
+    wire [18:0] toc_absolute_sector = (cue_toc_track ? scanned_index1 : disc_sectors) + FIRST_LBA;
 
     always @(posedge clk) begin
-        if (start_frame && !packed_disc) begin
-            relative_time <= toc ? {10'd0, toc_frame} : disc_sector;
+        if (start_frame && cue_disc) begin
+            relative_time <= toc ? {10'd0, toc_frame} : track_relative_time;
             msf_left <= toc ? toc_absolute_sector : position;
             msf_minutes <= 0;
             msf_seconds <= 0;
             msf_state <= MSF_ABSOLUTE;
-            q_control <= !toc || toc_frame < 3 ? 8'h41 : 8'h01;
-            q_track <= toc ? 8'd0 : 8'd1;
-            q_index <= 1;
-            q_fixed_time <= toc && toc_frame < 9;
-            q_fixed_msf <= 24'h000200;
-            if (cue_disc) begin
-                q_control <= !toc || cue_toc_track ? cue_q_control : 8'h01;
-                q_track <= toc ? 8'd0 : cue_q_bcd;
-                q_fixed_time <= 0;
-                if (!toc) begin
-                    q_index <= {7'd0, !track_before_index1};
-                    relative_time <= track_relative_time;
-                end else if (cue_toc_track) begin
-                    q_index <= cue_q_bcd;
-                end else if (cue_toc_point == cue_tracks) begin
-                    q_index <= 8'ha0;
-                    q_fixed_time <= 1;
-                    q_fixed_msf <= audio_disc ? 24'h010000 : 24'h012000;
-                end else if (cue_toc_point == cue_tracks + 1'b1) begin
-                    q_index <= 8'ha1;
-                    q_fixed_time <= 1;
-                    q_fixed_msf <= {cue_q_bcd, 16'd0};
-                end else begin
-                    q_index <= 8'ha2;
-                end
-            end else if (toc && toc_frame >= 3) begin
-                if (toc_frame < 6) begin
-                    q_index <= 8'ha0;
-                    q_fixed_msf <= 24'h012000;
-                end else if (toc_frame < 9) begin
-                    q_index <= 8'ha1;
-                    q_fixed_msf <= 24'h010000;
-                end else
-                    q_index <= 8'ha2;
+            q_control <= !toc || cue_toc_track ? cue_q_control : 8'h01;
+            q_track <= toc ? 8'd0 : cue_q_bcd;
+            q_fixed_time <= 0;
+            if (!toc) begin
+                q_index <= {7'd0, !track_before_index1};
+            end else if (cue_toc_track) begin
+                q_index <= cue_q_bcd;
+            end else if (cue_toc_point == cue_tracks) begin
+                q_index <= 8'ha0;
+                q_fixed_time <= 1;
+                q_fixed_msf <= audio_disc ? 24'h010000 : 24'h012000;
+            end else if (cue_toc_point == cue_tracks + 1'b1) begin
+                q_index <= 8'ha1;
+                q_fixed_time <= 1;
+                q_fixed_msf <= {cue_q_bcd, 16'd0};
+            end else begin
+                q_index <= 8'ha2;
             end
         end else if (streaming && !frame_packed) begin
             case (msf_state)
@@ -853,8 +862,8 @@ module cdi_pocket_disc #(
     // before the next 75 Hz tick, even when a seek arrives during delivery.
     localparam Q_WORDS = 12;
     wire [10:0] cache_end = frame_packed ? SECTOR_WORDS + Q_WORDS : SECTOR_WORDS;
-    wire [11:0] cache_sector_offset = packed_disc ? 12'(file_sector[1:0] * (PACKED_BYTES / 4))
-                                                  : 12'(file_sector[1:0] * (SECTOR_BYTES / 4));
+    wire [11:0] cache_sector_offset = cue_disc ? 12'(file_sector[1:0] * (SECTOR_BYTES / 4))
+                                                : 12'(file_sector[1:0] * (PACKED_BYTES / 4));
     wire [1:0] toc_lane = frame_word[1:0];
     always @(posedge clk) begin
         cd_data_valid <= 0;
@@ -864,7 +873,7 @@ module cdi_pocket_disc #(
         end else if (start_frame) begin
             streaming <= 1;
             frame_toc <= toc;
-            frame_packed <= packed_disc;
+            frame_packed <= !cue_disc;
             frame_silence <= !toc && synthetic_gap;
             frame_word <= 0;
             word_clock <= 0;

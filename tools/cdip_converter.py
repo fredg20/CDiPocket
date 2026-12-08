@@ -48,7 +48,7 @@ class ConverterWindow:
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         ttk.Label(panel, text=WINDOW_TITLE, style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(panel, text='Logiciel indispensable afin de faire fonctionner les jeux CD-i Ready sur la Analogue Pocket.').grid(
+        ttk.Label(panel, text='Conversion obligatoire sur Pocket pour les jeux CD-i Ready et les CUE à plusieurs BIN.').grid(
             row=1, column=0, columnspan=2, sticky='w', pady=(3, 17))
 
         field_widgets = []

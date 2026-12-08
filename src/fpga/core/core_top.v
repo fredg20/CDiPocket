@@ -293,14 +293,19 @@ wire [31:0] slave_rom_rd_data;
 wire        slave_rom_ready;
 wire        nvram_selected;
 wire [31:0] nvram_rd_data;
+wire [9:0]  nvram_datatable_addr;
+wire        nvram_datatable_wren;
 wire        region_selected = bridge_addr == 32'h14000000;
+wire [2:0]  disc_error;
+wire        disc_status_selected = bridge_addr == 32'h14000010;
 wire        autoplay_selected = bridge_addr == 32'h1400000C;
 reg  [1:0]  region_mode = 0;
 reg         autoplay_enabled = 1'b1;
 
 always @(posedge clk_74a) begin
     if (bridge_wr && region_selected)
-        region_mode <= bridge_wr_data <= 32'd2 ? bridge_wr_data[1:0] : 2'd0;
+        // The current menu has PAL and NTSC only.
+        region_mode <= bridge_wr_data == 32'd1 ? 2'd1 : 2'd0;
     if (bridge_wr && autoplay_selected)
         autoplay_enabled <= bridge_wr_data == 32'd1;
 end
@@ -318,6 +323,8 @@ always @(*) begin
         bridge_rd_data = {30'd0, region_mode};
     else if (autoplay_selected)
         bridge_rd_data = {31'd0, autoplay_enabled};
+    else if (disc_status_selected)
+        bridge_rd_data = {29'd0, disc_error};
     else
         bridge_rd_data = 0;
 end
@@ -468,9 +475,9 @@ core_bridge_cmd icb (
     .target_buffer_param_struct ( 32'h15000000 ),
     .target_buffer_resp_struct  ( 32'h15000000 ),
     
-    .datatable_addr         ( 10'd0 ),
-    .datatable_wren         ( 1'b0 ),
-    .datatable_data         ( 32'd0 ),
+    .datatable_addr         ( nvram_datatable_addr ),
+    .datatable_wren         ( nvram_datatable_wren ),
+    .datatable_data         ( 32'd8192 ),
     .datatable_q            ()
 
 );
@@ -499,11 +506,12 @@ cdi_pocket_system cdi (
     .target_openfile(target_dataslot_openfile), .target_slot(target_dataslot_id),
     .target_offset(target_dataslot_slotoffset), .target_length(target_dataslot_length),
     .target_done(target_dataslot_done), .target_error(target_dataslot_err),
-    .disc_path_selected(disc_path_selected), .disc_path_rd_data(disc_path_rd_data),
+    .disc_error(disc_error), .disc_path_selected(disc_path_selected), .disc_path_rd_data(disc_path_rd_data),
     .bridge_addr(bridge_addr), .bridge_rd(bridge_rd), .bridge_wr(bridge_wr),
     .bridge_wr_data(bridge_wr_data), .slave_rom_selected(slave_rom_selected),
     .slave_rom_ready(slave_rom_ready), .slave_rom_rd_data(slave_rom_rd_data),
     .nvram_selected(nvram_selected), .nvram_rd_data(nvram_rd_data),
+    .nvram_datatable_addr(nvram_datatable_addr), .nvram_datatable_wren(nvram_datatable_wren),
     .buttons(cont1_key[6:0]), .analog_pad_connected(cont1_key[31:28] == 4'h3),
     .left_stick(cont1_joy[15:0]), .video_rgb(video_rgb), .video_rgb_clock(video_rgb_clock),
     .video_rgb_clock_90(video_rgb_clock_90), .video_hs(video_hs), .video_vs(video_vs),

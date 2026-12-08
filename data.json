@@ -3,6 +3,15 @@
         "magic": "APF_VER_1",
         "data_slots": [
             {
+                "name": "CD-i Disc",
+                "id": 2,
+                "required": true,
+                "parameters": 8,
+                "extensions": ["cue", "cdip"],
+                "deferload": true,
+                "address": "0x12000000"
+            },
+            {
                 "name": "CD-i BIOS",
                 "id": 0,
                 "required": true,
@@ -23,21 +32,11 @@
                 "address": "0x10000000"
             },
             {
-                "name": "CD-i Disc",
-                "id": 2,
-                "required": true,
-                "parameters": 9,
-                "extensions": ["cue", "cdip"],
-                "deferload": true,
-                "address": "0x12000000"
-            },
-            {
                 "name": "CD-i NVRAM",
                 "id": 3,
                 "required": false,
-                "parameters": 32,
-                "filename": "nvram.sav",
-                "extensions": ["sav"],
+                "parameters": 36,
+                "extensions": ["nvr"],
                 "nonvolatile": true,
                 "size_exact": 8192,
                 "size_maximum": 8192,
@@ -61,6 +60,15 @@
                 "extensions": ["rom"],
                 "size_exact": 131072,
                 "address": "0x16000000"
+            },
+            {
+                "name": "CD-i Disc",
+                "id": 6,
+                "required": false,
+                "parameters": 9,
+                "extensions": ["cue", "cdip"],
+                "deferload": true,
+                "address": "0x12000000"
             }
         ]
     }

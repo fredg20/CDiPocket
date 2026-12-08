@@ -37,6 +37,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     input  wire        bridge_rd,
     input  wire        bridge_wr,
     input  wire [31:0] bridge_wr_data,
+    output wire [2:0]  disc_error,
     output wire        disc_path_selected,
     output wire [31:0] disc_path_rd_data,
     output wire        slave_rom_selected,
@@ -44,6 +45,8 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     output wire [31:0] slave_rom_rd_data,
     output wire        nvram_selected,
     output wire [31:0] nvram_rd_data,
+    output wire [9:0]  nvram_datatable_addr,
+    output wire        nvram_datatable_wren,
     input  wire [6:0]  buttons,
     input  wire        analog_pad_connected,
     input  wire [15:0] left_stick,
@@ -125,8 +128,6 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     reg autoplay_boot = 1'b1;
     wire autoplay_boot_cdi;
     reg  region_ntsc_boot = 0;
-    wire reset_action = bridge_wr && bridge_addr == 32'h14000004 && bridge_wr_data == 32'd1;
-    wire eject_action = host_reset_n && bridge_wr && bridge_addr == 32'h14000008 && bridge_wr_data == 32'd1;
     wire region_setting_changed = region_mode != region_mode_boot;
     reg reset_request_host = 0, reset_request_seen = 0;
     reg restart_autoplay_host = 0;
@@ -148,16 +149,15 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
                            .o({cdi_analog_pad_connected, cdi_left_stick}), .clk(clk30));
 
     always @(posedge host_clk) begin
-        // APF can write the same menu value repeatedly. Only a new
-        // region or an explicit player action should restart a live player.
+        // APF can write the same menu value repeatedly. Restart when it changes.
         if (!host_reset_n || region_setting_changed)
             region_mode_boot <= region_mode;
         // Apply the saved preference before Reset Exit.
         if (!host_reset_n)
             autoplay_boot <= autoplay_enabled;
-        if (host_reset_n && (reset_action || eject_action || region_setting_changed)) begin
+        if (host_reset_n && region_setting_changed) begin
             reset_request_host <= !reset_request_host;
-            restart_autoplay_host <= region_setting_changed && autoplay_enabled && !reset_action && !eject_action;
+            restart_autoplay_host <= autoplay_enabled;
         end
     end
 
@@ -250,7 +250,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         reset_request_seen <= reset_request_cdi;
         boot_media_seen <= initial_media_ready;
         // The player can reset itself during startup. Keep the selected
-        // boot path until a Pocket reset, region change, or eject action.
+        // boot path until a Pocket reset or region change.
         if (!reset_n_cdi)
             autoplay_allowed <= autoplay_boot_cdi;
         else if (host_restart)
@@ -353,13 +353,13 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
     wire cd_stop_sector_delivery, cd_img_mount, cd_audio_disc;
     cdi_pocket_disc disc (
-        .host_clk, .host_ready(host_reset_n), .eject(eject_action),
+        .host_clk, .host_ready(host_reset_n),
         .slot_request_write, .slot_id, .slot_write_ok(disc_slot_ok),
         .slots_complete, .slot_update, .slot_update_id, .slot_update_size,
         .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data(bridge_wr_data),
         .path_selected(disc_path_selected), .path_rd_data(disc_path_rd_data),
         .target_read, .target_getfile, .target_openfile, .target_slot,
-        .target_offset, .target_length, .target_done, .target_error,
+        .target_offset, .target_length, .target_done, .target_error, .disc_error,
         .clk(clk30), .run, .reinsert_playable_disc, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
@@ -406,6 +406,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         assign {audio_left, audio_right} = 32'd0;
         assign {nvram_ready, nvram_idle_cdi} = 2'b11;
         assign {nvram_slot_ok, nvram_selected, nvram_rd_data} = '0;
+        assign {nvram_datatable_addr, nvram_datatable_wren} = '0;
         assign slot_read_ack = slot_request_read;
         assign slot_read_ok = 1'b1;
         if (!SDRAM_TEST) assign rgb = '0;
@@ -423,6 +424,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .slot_size, .slot_write_ok(nvram_slot_ok), .slots_complete,
         .slot_read(slot_request_read), .slot_read_id,
         .slot_read_ack(nvram_read_ack), .slot_read_ok(nvram_read_ok), .ready(nvram_ready),
+        .datatable_addr(nvram_datatable_addr), .datatable_wren(nvram_datatable_wren),
         .bridge_addr, .bridge_rd, .bridge_wr, .bridge_wr_data,
         .bridge_hit(nvram_selected), .bridge_rd_data(nvram_rd_data),
         .clk(clk30), .core_idle(nvram_idle_cdi), .nvram_addr,

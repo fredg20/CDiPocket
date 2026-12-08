@@ -1,4 +1,4 @@
-// APF slot 3 holds the shared 8 KiB MK48T08 image. Stage a complete
+// APF slot 3 holds the 8 KiB MK48T08 image. Stage a complete
 // host write before restoring it, and capture a snapshot before a host read.
 module cdi_pocket_nvram (
     input  wire        host_clk,
@@ -13,6 +13,8 @@ module cdi_pocket_nvram (
     output wire        slot_read_ack,
     output wire        slot_read_ok,
     output wire        ready,
+    output wire [9:0]  datatable_addr,
+    output wire        datatable_wren,
     input  wire [31:0] bridge_addr,
     input  wire        bridge_rd,
     input  wire        bridge_wr,
@@ -49,6 +51,28 @@ module cdi_pocket_nvram (
     assign slot_read_ok = reading_slot && !host_reset_n && save_valid && snapshot_requested && !transfer_pending;
     assign slot_read_ack = reading_slot && (slot_read_ok || host_reset_n || (!loading && !save_valid));
     assign ready = !loading && !transfer_pending;
+
+    // APF reports zero bytes for a new save even when it fills the buffer.
+    // Publish the fixed image size so Quit will request the snapshot.
+    reg [4:0] save_slot_index = 0;
+    reg save_slot_known = 0, save_slot_empty = 0;
+    wire table_write = bridge_wr && bridge_addr[31:8] == 24'hf80020;
+    assign datatable_addr = {4'd0, save_slot_index, 1'b1};
+    assign datatable_wren = slots_complete && !host_reset_n && ready &&
+                            save_valid && save_slot_known && save_slot_empty;
+
+    always @(posedge host_clk) begin
+        if (table_write && !bridge_addr[2]) begin
+            if (bridge_wr_data == {16'd0, SLOT_ID}) begin
+                save_slot_index <= bridge_addr[7:3];
+                save_slot_known <= 1;
+            end
+        end else if (table_write && save_slot_known && bridge_addr[7:3] == save_slot_index) begin
+            save_slot_empty <= bridge_wr_data == 0;
+        end
+        if (datatable_wren)
+            save_slot_empty <= 0;
+    end
 
     wire [10:0] bridge_word = bridge_addr[12:2];
     assign bridge_hit = bridge_addr[31:13] == SAVE_BASE[31:13];

@@ -20,7 +20,7 @@ module cdi_pocket_disc_tb;
     reg slot_request_write = 0;
     reg [15:0] slot_id = 0;
     wire slot_write_ok;
-    reg [15:0] slot_update_id = 2;
+    reg [15:0] slot_update_id = 2, expected_media_slot = 2;
     reg [31:0] slot_update_size = 0;
     reg bridge_rd = 0, bridge_wr = 0;
     reg [31:0] bridge_addr = 0, bridge_data = 0;
@@ -30,7 +30,7 @@ module cdi_pocket_disc_tb;
     wire [31:0] target_offset, target_length;
     reg target_done = 1;
     reg [2:0] target_error = 0;
-    reg eject = 0;
+    wire [2:0] disc_error;
     reg run = 0, reinsert_playable_disc = 0, sector_tick = 0, seek = 0, stop = 0;
     reg [31:0] seek_lba = 0;
     wire mount, mounted, audio_disc, cd_data_valid, delivered;
@@ -174,7 +174,9 @@ module cdi_pocket_disc_tb;
         length = target_length;
         version = media_version;
         text_data = cue_text;
-        cue_read = target_slot == 2 && text_data.len() != 0;
+        if (target_slot != 4 && target_slot != expected_media_slot)
+            $fatal(1, "Data read used slot %0d instead of %0d", target_slot, expected_media_slot);
+        cue_read = target_slot == expected_media_slot && text_data.len() != 0;
         pvd_read = version >= NATIVE_PVD && offset == PVD_OFFSET && length == 600;
         if (pvd_read)
             pvd_requests = pvd_requests + 1;
@@ -182,7 +184,9 @@ module cdi_pocket_disc_tb;
             requests = requests + 1;
         if (cue_read && (length % 4 != 0 || offset + length > text_data.len()))
             $fatal(1, "Incorrect CUE read, offset %0d length %0d", offset, length);
-        if (!cue_read && version < 2 && (offset % (4 * SECTOR_BYTES) != 0 ||
+        if (!cue_read && version < 2 && target_slot == expected_media_slot && (offset != 0 || length != HEADER_BYTES))
+            $fatal(1, "A raw image in the disc slot was read beyond its candidate CDIP header");
+        if (!cue_read && version < 2 && target_slot == 4 && (offset % (4 * SECTOR_BYTES) != 0 ||
             length != (offset < 8 * SECTOR_BYTES ? 4 : 2) * SECTOR_BYTES ||
             offset + length > DISC_SECTORS * SECTOR_BYTES))
             $fatal(1, "Incorrect APF read, offset %0d length %0d", offset, length);
@@ -219,7 +223,7 @@ module cdi_pocket_disc_tb;
         integer offset;
         if (host_busy)
             $fatal(1, "Get Filename overlapped a sector read");
-        if (target_slot != 2 || !host_ready)
+        if (target_slot != expected_media_slot || !host_ready)
             $fatal(1, "Get Filename used the wrong slot or ran during APF reset");
         path_requests = path_requests + 1;
         path = filename;
@@ -291,6 +295,7 @@ module cdi_pocket_disc_tb;
 
     task automatic reload(input [31:0] size);
         @(negedge host_clk);
+        expected_media_slot = slot_update_id;
         slot_update_size = size;
         slot_update = 1;
         @(negedge host_clk);
@@ -386,16 +391,19 @@ module cdi_pocket_disc_tb;
 
     initial begin
         bit boot_from_cue, boot_from_cdip, boot_from_iso, boot_from_pvd, boot_playable, boot_mixed;
+        bit boot_missing;
         integer pvd_version;
         reg [31:0] boot_size;
         string track_filename, track_mode;
         boot_from_iso = $test$plusargs("STARTUP_ISO");
         boot_mixed = $test$plusargs("STARTUP_MIXED_CUE");
-        boot_from_cue = boot_from_iso || boot_mixed || $test$plusargs("STARTUP_CUE");
+        boot_missing = $test$plusargs("STARTUP_MISSING_CUE");
+        boot_from_cue = boot_from_iso || boot_mixed || boot_missing || $test$plusargs("STARTUP_CUE");
         boot_from_cdip = $test$plusargs("STARTUP_CDIP");
         boot_from_pvd = $value$plusargs("STARTUP_PVD=%d", pvd_version);
-        boot_playable = boot_from_cue || (boot_from_pvd && (pvd_version == NATIVE_PVD || pvd_version == BRIDGE_PVD));
-        boot_size = DISC_SECTORS * SECTOR_BYTES;
+        boot_playable = (boot_from_cue && !boot_missing) ||
+                        (boot_from_pvd && (pvd_version == NATIVE_PVD || pvd_version == BRIDGE_PVD));
+        boot_size = 0;
         // Pocket asks permission for the selected disc before publishing its
         // size at boot, even though the slot's file is loaded on demand.
         @(negedge host_clk);
@@ -427,6 +435,8 @@ module cdi_pocket_disc_tb;
                     "TRACK 03 AUDIO\nINDEX 00 00:00:05\nINDEX 01 00:00:06\n",
                     "TRACK 04 AUDIO\nPREGAP 00:00:02\nINDEX 01 00:00:08"};
             boot_size = cue_text.len();
+            if (boot_missing)
+                open_error = 3;
         end else if (boot_from_cdip) begin
             filename = "/Assets/cdi/common/Startup Audio (USA).cdip";
             media_version = 3;
@@ -457,6 +467,19 @@ module cdi_pocket_disc_tb;
         if (startup_disc_playable != boot_playable || mounted != boot_playable || mount)
             $fatal(1, "Initial media identification failed before player release");
         run = 1;
+        if (boot_missing) begin
+            if (open_requests != 1 || disc_error != 1)
+                $fatal(1, "Startup CUE did not report its missing file");
+            open_error = 0;
+            reload(cue_text.len());
+            check_auto_mount(1);
+            if (open_requests != 2 || disc_error != 0)
+                $fatal(1, "A valid CUE did not recover after startup with a missing BIN");
+            $display("PASS: startup with missing BIN and recovery through disc replacement");
+            $finish;
+        end
+        if (disc_error != (boot_from_pvd && pvd_version == SHORT_PVD ? 4 : 0))
+            $fatal(1, "Unexpected disc status at startup");
         if (boot_from_cue) begin
             @(negedge clk);
             if (!mounted || mount || !disc_prefers_ntsc || open_requests != 1)
@@ -513,10 +536,10 @@ module cdi_pocket_disc_tb;
             $display("PASS: CDIP descriptor fixture %0d, playable=%b, audio replacement", pvd_version, boot_playable);
             $finish;
         end
-        tick();
-        if (!mounted || !mount)
-            $fatal(1, "Disc failed to mount");
         if (boot_from_cdip) begin
+            tick();
+            if (!mounted || !mount)
+                $fatal(1, "Startup CDIP failed to mount");
             if (!audio_disc || disc_prefers_ntsc || open_requests != 0 || pvd_requests != 0)
                 $fatal(1, "Startup audio CDIP did not use the normal player path");
             restart_player(0);
@@ -526,6 +549,11 @@ module cdi_pocket_disc_tb;
             $finish;
         end
 
+        filename = "/Assets/cdi/common/Test.cue";
+        expected_bin_path = "/Assets/cdi/common/Test.bin";
+        cue_text = "FILE \"Test.bin\" BINARY\nTRACK 01 CDI/2352\nINDEX 01 00:00:00\n";
+        reload(cue_text.len());
+        check_auto_mount(0);
         jump(32'hffff0000);
         for (integer i = 0; i < 12; i = i + 1) begin
             if (i < 3)
@@ -566,11 +594,14 @@ module cdi_pocket_disc_tb;
             $fatal(1, "Short transfer was not retried safely");
         check_frame(0, 0, 80'h41010100000000000200);
 
-        // Replace an equal-size BIN while an APF read of the old one is active.
+        if (disc_error != 4)
+            $fatal(1, "Short transfer was not reported as a disc read error");
+
+        // Replace an equal-size CUE image while an APF read of the old one is active.
         jump(158);
         wait(host_busy);
         media_version = 1;
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        reload(cue_text.len());
         cache_idle();
         if (mounted)
             $fatal(1, "Replacement did not clear the previous mount");
@@ -578,6 +609,8 @@ module cdi_pocket_disc_tb;
         jump(158);
         cache_idle();
         check_frame(8, 1, 80'h41010100000800000208);
+        if (disc_error != 0)
+            $fatal(1, "Replacing the disc did not clear its read error");
 
         stop = 1;
         @(negedge clk);
@@ -587,12 +620,16 @@ module cdi_pocket_disc_tb;
         if (words != 0)
             $fatal(1, "Data streamed after stop");
 
-        reload(DISC_SECTORS * SECTOR_BYTES - 1);
-        repeat (100) @(negedge clk);
+        opened_bin_size = DISC_SECTORS * SECTOR_BYTES - 1;
+        reload(cue_text.len());
+        cache_idle();
         tick();
-        if (mounted)
-            $fatal(1, "Partial sector image was mounted");
+        if (mounted || disc_error != 3)
+            $fatal(1, "A CUE backed by a partial sector was not rejected");
+        opened_bin_size = DISC_SECTORS * SECTOR_BYTES;
 
+        filename = "/Assets/cdi/common/Game.cdip";
+        cue_text = "";
         media_version = 2;
         reload(PACKED_SIZE);
         cache_idle();
@@ -619,8 +656,14 @@ module cdi_pocket_disc_tb;
         reload(PACKED_SIZE);
         cache_idle();
         tick();
-        if (mounted)
-            $fatal(1, "An invalid header was mounted");
+        if (mounted || disc_error != 3)
+            $fatal(1, "An invalid CDIP header was not rejected as unsupported");
+        filename = "/Assets/cdi/common/Broken.cdip";
+        reload(DISC_SECTORS * SECTOR_BYTES);
+        cache_idle();
+        tick();
+        if (mounted || disc_error != 3)
+            $fatal(1, "A CDIP with a raw BIN size was mounted");
 
         // Replace a mixed-mode image while the header request is in flight.
         media_version = 2;
@@ -639,22 +682,21 @@ module cdi_pocket_disc_tb;
         check_frame(0, 3, sector_payload(0, 3));
 
         filename = "/Assets/cdi/common/Album (USA).cdip";
-        reload(PACKED_SIZE);
+        reload(HEADER_BYTES + DISC_SECTORS * PACKED_BYTES);
         cache_idle();
         tick();
         if (!mounted || disc_prefers_ntsc)
             $fatal(1, "Audio-only disc requested a video region");
 
-        media_version = 0;
-        filename = "/Assets/cdi/common/Link - The Faces of Evil (uSa).bin";
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        media_version = 2;
+        filename = "/Assets/cdi/common/Link - The Faces of Evil (uSa).cdip";
+        reload(PACKED_SIZE);
         check_auto_mount(1);
 
-        filename = "/Assets/cdi/common/(Japan)/Tetris (USA, Europe).bin";
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        filename = "/Assets/cdi/common/(Japan)/Tetris (USA, Europe).cdip";
+        reload(PACKED_SIZE);
         check_auto_mount(0);
 
-        media_version = 2;
         filename = "/Assets/cdi/common/Game (Japan).cdip";
         reload(PACKED_SIZE);
         check_auto_mount(1);
@@ -668,25 +710,26 @@ module cdi_pocket_disc_tb;
         reload(PACKED_SIZE);
         check_auto_mount(0);
 
-        filename = "Disc (Canada).bin";
-        media_version = 1;
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        filename = "Disc (Canada).cdip";
+        reload(PACKED_SIZE);
         check_auto_mount(1);
 
         filename_error = 1;
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        reload(PACKED_SIZE);
         check_auto_mount(0);
         filename_error = 0;
 
-        filename = "Disc (NTSC).bin";
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        filename = "Disc (NTSC).cdip";
+        reload(PACKED_SIZE);
         check_auto_mount(1);
-        filename = {"Disc (NTSC).bin", {250{"-"}}};
-        reload(DISC_SECTORS * SECTOR_BYTES);
+        filename = {"Disc (NTSC).cdip", {250{"-"}}};
+        reload(PACKED_SIZE);
         check_auto_mount(0);
 
         // The selected CUE's name determines region, and the referenced
         // BIN may have a different name. Use CRLF and a partial final word.
+        open_requests = 0;
+        media_version = 1;
         filename = "/Assets/cdi/common/CD-i Library/Link (USA).CuE";
         expected_bin_path = "/Assets/cdi/common/CD-i Library/Actual Track.bin";
         cue_text = {"CATALOG 0000000000000", 8'h0d, 8'h0a,
@@ -708,32 +751,46 @@ module cdi_pocket_disc_tb;
         reload(cue_text.len());
         repeat (2000) @(negedge clk);
         tick();
-        if (mounted || disc_region_valid || playable_disc_loaded || open_requests != 2)
-            $fatal(1, "CUE with a missing BIN mounted");
+        if (mounted || disc_region_valid || playable_disc_loaded || open_requests != 2 || disc_error != 1)
+            $fatal(1, "CUE with a missing BIN was not rejected with the right status");
         open_error = 0;
 
         cue_text = {cue_text, 8'h0a, "  TRACK 02 AUDIO", 8'h0a, "    INDEX 01 00:02:00", 8'h0a};
         reload(cue_text.len());
         repeat (2000) @(negedge clk);
         tick();
-        if (mounted || disc_region_valid || open_requests != 3)
-            $fatal(1, "CUE with a track beyond the BIN mounted");
+        if (mounted || disc_region_valid || open_requests != 3 || disc_error != 2)
+            $fatal(1, "A track beyond the BIN was not reported as invalid CUE");
 
-        filename = "/Assets/cdi/common/Game.bin";
-        cue_text = "";
-        reload(DISC_SECTORS * SECTOR_BYTES);
-        check_auto_mount(0);
-        if (open_requests != 3)
-            $fatal(1, "BIN selected directly tried to open a referenced file");
+        cue_text = {"FILE \"Actual Track.bin\" BINARY", 8'h0a,
+                    "  TRACK 01 MODE1/2048", 8'h0a, "    INDEX 01 00:00:00", 8'h0a};
+        reload(cue_text.len());
+        repeat (2000) @(negedge clk);
+        tick();
+        if (mounted || open_requests != 3 || disc_error != 3)
+            $fatal(1, "An unsupported CUE track mode was not reported");
 
-        // Eject with a read already in flight. The host can finish that read,
-        // but its data must not become visible or remount after a player reset.
+        cue_text = {"FILE \"Actual Track.bin\" BINARY", 8'h0a,
+                    "  TRACK 01 MODE2/2352", 8'h0a, "    INDEX 01 00:00:00", 8'h0a,
+                    "FILE \"Other Track.bin\" BINARY", 8'h0a,
+                    "  TRACK 02 AUDIO", 8'h0a, "    INDEX 01 00:00:00", 8'h0a};
+        reload(cue_text.len());
+        repeat (2000) @(negedge clk);
+        tick();
+        if (mounted || open_requests != 3 || disc_error != 3)
+            $fatal(1, "A multi-file CUE was not reported as unsupported");
+
+        cue_text = {"FILE \"Actual Track.bin\" BINARY", 8'h0a,
+                    "  TRACK 01 MODE2/2352", 8'h0a, "    INDEX 01 00:00:00", 8'h0a};
+        reload(cue_text.len());
+        check_auto_mount(1);
+        if (open_requests != 4 || disc_error != 0)
+            $fatal(1, "A valid CUE could not clear the error");
+
+        // A slot update can clear the loaded image while a read is still in flight.
         jump(150);
         wait (host_busy);
-        @(negedge host_clk);
-        eject = 1;
-        @(negedge host_clk);
-        eject = 0;
+        reload(0);
         run = 0;
         cache_idle();
         run = 1;
@@ -741,15 +798,46 @@ module cdi_pocket_disc_tb;
         jump(150);
         tick();
         repeat (300) @(negedge clk);
-        if (mounted || disc_region_valid || words != 0)
-            $fatal(1, "Ejected disc was still accessible after reset");
+        if (mounted || disc_region_valid || words != 0 || disc_error != 0)
+            $fatal(1, "Clearing the slot left the previous disc or an error visible");
 
-        reload(DISC_SECTORS * SECTOR_BYTES);
-        check_auto_mount(0);
+        reload(cue_text.len());
+        check_auto_mount(1);
         jump(150);
         cache_idle();
         check_frame(0, 1, 80'h41010100000000000200);
-        $display("PASS: raw and packed discs, TOC and Q CRC, cache, Auto region, CUE reinsertion and eject");
+
+        filename = "/Assets/cdi/common/Game.bin";
+        cue_text = "";
+        reload(DISC_SECTORS * SECTOR_BYTES);
+        cache_idle();
+        tick();
+        if (mounted || open_requests != 5 || disc_error != 3)
+            $fatal(1, "The disc slot accepted a raw BIN");
+
+        // The per-disc profile keeps slot 2 as the filename anchor and swaps through slot 6.
+        slot_update_id = 6;
+        filename = "/Assets/cdi/common/Changed.cdip";
+        media_version = 2;
+        reload(PACKED_SIZE);
+        check_auto_mount(0);
+        jump(152);
+        cache_idle();
+        check_frame(2, 2, sector_payload(2, 2));
+
+        filename = "/Assets/cdi/common/Changed.cue";
+        expected_bin_path = "/Assets/cdi/common/Actual Track.bin";
+        cue_text = "FILE \"Actual Track.bin\" BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n";
+        media_version = 1;
+        reload(cue_text.len());
+        check_auto_mount(0);
+        if (open_requests != 6 || disc_error != 0)
+            $fatal(1, "A CUE loaded through the swap slot did not open its BIN");
+        jump(152);
+        cache_idle();
+        check_frame(2, 1, 80'h41010100000200000202);
+
+        $display("PASS: CUE and CDIP, TOC and Q CRC, cache, reinsertion and both disc swap slots");
         $finish;
     end
 endmodule

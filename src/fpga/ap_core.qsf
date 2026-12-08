@@ -788,3 +788,5 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/fmv/yuv_frame_adr_fif
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_demuxer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/mpeg/mpeg_playback_timer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl/vmpeg.sv
+
+set_global_assignment -name AUTO_RESOURCE_SHARING ON

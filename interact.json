@@ -25,6 +25,21 @@
                 "defaultval": 1,
                 "value": 1,
                 "value_off": 0
+            },
+            {
+                "name": "Disc status",
+                "id": 3,
+                "type": "list",
+                "enabled": true,
+                "address": "0x14000010",
+                "defaultval": 0,
+                "options": [
+                    { "name": "No error", "value": 0 },
+                    { "name": "BIN or ISO missing", "value": 1 },
+                    { "name": "Invalid CUE", "value": 2 },
+                    { "name": "Unsupported format", "value": 3 },
+                    { "name": "Disc read error", "value": 4 }
+                ]
             }
         ],
         "messages": []
