@@ -9,9 +9,7 @@ Le nom du ZIP d’installation reprend l’auteur, le nom du cœur, la version e
 | Fichier | Usage |
 | --- | --- |
 | [Retr0Spect2.CDi_1.0_2026-12-08.zip](Retr0Spect2.CDi_1.0_2026-12-08.zip) | Installer le cœur et les trois ROM sur la microSD |
-| [CDiPocket-1.0-sources.zip](CDiPocket-1.0-sources.zip) | Consulter les sources et le guide de compilation |
 | [Convertisseur CDIP 1.0.0.exe](<Convertisseur CDIP 1.0.0.exe>) | Convertir les disques sous Windows |
-| [SHA256SUMS.txt](SHA256SUMS.txt) | Vérifier les fichiers téléchargés |
 
 ## Installation
 

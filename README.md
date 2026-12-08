@@ -9,9 +9,7 @@ Le paquet d’installation est daté du **8 décembre 2026**. [Versions GitHub](
 | Fichier | Contenu |
 | --- | --- |
 | `Retr0Spect2.CDi_1.0_2026-12-08.zip` | Cœur openFPGA et trois ROM à installer sur la microSD |
-| `CDiPocket-1.0-sources.zip` | Projet Quartus, sources des firmwares MPEG et du convertisseur CDIP, bancs de simulation et licences |
 | `Convertisseur CDIP 1.0.0.exe` | Convertisseur autonome pour Windows |
-| `SHA256SUMS.txt` | Empreintes des deux ZIP et du convertisseur |
 
 ## Installation
 
