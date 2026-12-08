@@ -1,8 +1,9 @@
 # Fichiers de travail locaux et dépôt CD-i MiSTer de référence
 /TODO.md
 
-# Archives et empreintes générées pour les releases
+# Fichiers binaires de distribution
 /dist/*.zip
+/dist/Convertisseur CDIP *.exe
 
 # ROM, sauvegardes et images de disque de la Pocket
 /Assets/

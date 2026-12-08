@@ -36,7 +36,9 @@ Si tu viens de `Developer.CDi`, déplace les réglages et préréglages à conse
 
 ### Convertisseur CDIP
 
-Dans le **Convertisseur CDIP** pour Windows, choisis le CUE, puis clique sur **Convertir**. Le CDIP est créé à côté du CUE par défaut. Choisis ensuite ce CDIP sur la Pocket. L’interface et la ligne de commande utilisent Python **3.10 ou plus récent**. Pour l’interface graphique, Python doit aussi inclure Tkinter.
+Sous Windows, lance **`Convertisseur CDIP 1.0.0.exe`**, fourni séparément avec la version 1.0. Choisis le CUE, puis clique sur **Convertir**. Le CDIP est créé à côté du CUE par défaut. Choisis ensuite ce CDIP sur la Pocket.
+
+Pour lancer le convertisseur depuis les sources, utilise Python **3.10 ou plus récent**. L’interface graphique utilise Tkinter.
 
 ```powershell
 pythonw tools/cdip_converter.py
@@ -97,7 +99,8 @@ La version 1.0 utilise le bitstream validé dans le cœur principal **CDi 0.5.4-
 
 - `CDiPocket-1.0.zip` contient le cœur openFPGA et les trois ROM.
 - `CDiPocket-1.0-sources.zip` contient le projet Quartus, les sources des firmwares MPEG, le convertisseur CDIP, les bancs de simulation et les licences.
-- `SHA256SUMS.txt`, fourni avec la version, contient les empreintes des archives.
+- `Convertisseur CDIP 1.0.0.exe` est l’exécutable autonome pour Windows.
+- `SHA256SUMS.txt` contient les empreintes des deux ZIP et du convertisseur.
 
 Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utilise **Quartus Prime Lite 25.1std** et Python **3.10 ou plus récent**. Depuis la racine des sources, lance les commandes suivantes avec `quartus_sh` dans le `PATH`.
 
