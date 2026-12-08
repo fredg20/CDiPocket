@@ -26,7 +26,7 @@ Le nom du ZIP d’installation reprend l’auteur, le nom du cœur, la version e
 | CDIP | Le `.cdip` |
 | CD-i Ready ou CUE à plusieurs BIN | Le `.cdip` produit par le Convertisseur CDIP |
 
-Sous Windows, lance `Convertisseur CDIP 1.0.0.exe`, choisis ton CUE et clique sur **Convertir**. Pour lancer le convertisseur depuis l’archive des sources, utilise `pythonw tools/cdip_converter.py` avec Python 3.10 ou plus récent et Tkinter.
+Sous Windows, lance `Convertisseur CDIP 1.0.0.exe`, choisis ton CUE et clique sur **Convertir**. Depuis une copie du dépôt, tu peux aussi lancer `pythonw tools/cdip_converter.py` avec Python 3.10 ou plus récent et Tkinter.
 
 Dans **Core Settings**, **Autoplay** lance les jeux compatibles, **Video region** sélectionne PAL ou NTSC et **Load CD-i Disc** permet de changer de disque en cours de partie. Les CD audio s’ouvrent dans le lecteur Philips. En cas de problème de chargement, consulte **Disc status**.
 
@@ -40,4 +40,4 @@ Les sauvegardes `.nvr` sont des fichiers bruts de 8 192 octets. Pour les échang
 
 ## Crédits
 
-Port de **Retr0Spect2**, créé avec l’assistance de **Codex**, à partir de CD-i MiSTer et du modèle openFPGA d’Analogue. Les sources, les licences et le guide de compilation accompagnent cette version.
+Port de **Retr0Spect2**, créé avec l’assistance de **Codex**, à partir de CD-i MiSTer et du modèle openFPGA d’Analogue. Les sources, les licences et le guide de compilation sont dans le dépôt. [Dépôt CDiPocket](https://github.com/fredg20/CDiPocket)

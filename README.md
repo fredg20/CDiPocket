@@ -118,7 +118,7 @@ New-Item -ItemType Directory -Path output -Force | Out-Null
 python experiments/dvc/package.py src "output/$cdiArchive" --main --rom-dir 'C:\chemin\vers\les-ROM'
 ```
 
-Le paquetage vérifie le placement et les marges TimeQuest. Le dossier passé à `--rom-dir` contient les trois fichiers `boot0.rom`, `boot1.rom` et `boot2.rom`. Les fichiers `.mem` nécessaires à Quartus sont fournis. L’archive des sources contient aussi les instructions pour régénérer les firmwares MPEG. [Journal de développement du DVC](experiments/dvc/README.md)
+Le paquetage vérifie le placement et les marges TimeQuest. Le dossier passé à `--rom-dir` contient les trois fichiers `boot0.rom`, `boot1.rom` et `boot2.rom`. Le dépôt contient les fichiers `.mem` nécessaires à Quartus. [Journal de développement du DVC](experiments/dvc/README.md)
 
 ## Crédits et licences
 
