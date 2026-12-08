@@ -1,3 +1,2 @@
 8ff7f01bb6f9a20d069b5d3af267b240c32ee04e9292bea2d086942cc1afbbd3  Retr0Spect2.CDi_1.0_2026-12-08.zip
-822f84fa91810b3e39fecfeca2be89d1ea94fa2de410d248bbcf87c699b9856f  CDiPocket-1.0-sources.zip
 80db409662f54064d8935d704f68bc4c79937158293b659ba1d36da3b54f4ac0  Convertisseur CDIP 1.0.0.exe
