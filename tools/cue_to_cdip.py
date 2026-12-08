@@ -14,6 +14,23 @@ SIZE_REMAINDER = 1024
 LEAD_IN = 150
 MAX_SECTORS = 100 * 60 * 75 - LEAD_IN - 1
 SILENCE = bytes(SECTOR)
+SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
+PVD_SECTOR = 16
+
+
+def sector_scramble_mask():
+    # The CD-ROM scrambler starts at byte 12 with the polynomial x^15 + x + 1.
+    register = 1
+    mask = bytearray(SECTOR - len(SYNC))
+    for index in range(len(mask)):
+        for bit in range(8):
+            mask[index] |= (register & 1) << bit
+            feedback = (register ^ (register >> 1)) & 1
+            register = (register >> 1) | (feedback << 14)
+    return bytes(mask)
+
+
+SCRAMBLE_MASK = sector_scramble_mask()
 
 
 @dataclass
@@ -120,8 +137,8 @@ def plan_tracks(files):
                 raise ValueError(f'track {track.number:02}: invalid or missing indexes')
             gap = track.synthetic_gap or 0
             if track.number == 1:
-                if track.index1 != 0 or gap not in (0, LEAD_IN):
-                    raise ValueError('track 01 must start at 00:00:00 with the standard lead-in')
+                if gap not in (0, LEAD_IN) or (track.mode != 'AUDIO' and track.index1 != 0):
+                    raise ValueError('track 01 requires the standard lead-in and any stored pregap must be on an AUDIO track')
                 gap = 0
             elif gap and track.mode != 'AUDIO':
                 raise ValueError(f'track {track.number:02}: a data pregap must be stored as INDEX 00 sectors')
@@ -143,32 +160,58 @@ def msf(frames):
     return bytes((bcd(minutes), bcd(seconds), bcd(frames)))
 
 
+def decode_ready_sector(payload, absolute):
+    if not payload.startswith(SYNC):
+        return payload
+    expected = absolute + b'\x02'
+    header = payload[12:16]
+    if header != expected and bytes(a ^ b for a, b in zip(header, SCRAMBLE_MASK[:4])) == expected:
+        return SYNC + bytes(a ^ b for a, b in zip(payload[12:], SCRAMBLE_MASK))
+    return payload
+
+
+def is_cdi_ready(first_range):
+    source, track, _, _, index1 = first_range
+    if track.mode != 'AUDIO' or index1 <= PVD_SECTOR:
+        return False
+    absolute = msf(PVD_SECTOR + LEAD_IN)
+    with source.open('rb') as stream:
+        stream.seek(PVD_SECTOR * SECTOR)
+        sector = decode_ready_sector(stream.read(SECTOR), absolute)
+    return (sector.startswith(SYNC + absolute + b'\x02') and not sector[18] & 0x20 and
+            sector[24:31] == b'\x01CD-I \x01' and sector[32:40] == b'CD-RTOS ')
+
+
 def subchannel(control, track, point, relative, absolute):
     payload = bytes((control, track, point)) + msf(relative) + b'\0' + absolute
     return payload + pack('>H', crc_hqx(payload, 0) ^ 0xFFFF)
 
 
-def toc_header(ranges, sectors):
-    audio_only = all(track.mode == 'AUDIO' for _, track, _, _, _ in ranges)
+def toc_header(ranges, sectors, cdi_ready):
+    audio_toc = all(track.mode == 'AUDIO' for _, track, _, _, _ in ranges)
     points = [(track.control, bcd(track.number), msf(start + LEAD_IN))
               for _, track, _, _, start in ranges]
-    points += [(0x01, 0xA0, bytes((1, 0 if audio_only else 0x20, 0))),
+    points += [(0x01, 0xA0, bytes((1, 0 if audio_toc else 0x20, 0))),
                (0x01, 0xA1, bytes((bcd(len(ranges)), 0, 0))),
                (0x01, 0xA2, msf(sectors + LEAD_IN))]
-    header = bytearray(pack('>4sIII', b'CDI1', sectors, 3 * len(points), int(audio_only)))
+    # CD-i Ready has an audio TOC, while its first pregap contains a bootable volume.
+    header = bytearray(pack('>4sIII', b'CDI1', sectors, 3 * len(points), int(audio_toc and not cdi_ready)))
     for index, (control, point, absolute) in enumerate(points):
         for repeat in range(3):
             header.extend(subchannel(control, 0, point, index * 3 + repeat, absolute))
     return header.ljust(HEADER, b'\0')
 
 
-def pack_image(cue, output):
+def pack_image(cue, output, *, progress=None):
     ranges, sectors = plan_tracks(parse_cue(cue))
+    cdi_ready = is_cdi_ready(ranges[0])
     # Exclusive creation protects both source images and a prior conversion.
     target = output.open('xb')
     try:
         with target:
-            target.write(toc_header(ranges, sectors))
+            target.write(toc_header(ranges, sectors, cdi_ready))
+            if progress is not None:
+                progress(0, sectors)
             position = 0
             q_words = bytearray(24)
             for source, track, end, gap, index1 in ranges:
@@ -179,13 +222,18 @@ def pack_image(cue, output):
                         if len(payload) != SECTOR:
                             raise ValueError(f'{source} was truncated during conversion')
                         index = int(position >= index1)
+                        absolute = msf(position + LEAD_IN)
+                        if cdi_ready and track.number == 1 and index == 0:
+                            payload = decode_ready_sector(payload, absolute)
                         q_words[1::2] = subchannel(track.control, bcd(track.number), index,
-                                                    abs(position - index1), msf(position + LEAD_IN))
+                                                    abs(position - index1), absolute)
                         target.write(payload)
                         target.write(q_words)
                         position += 1
+                        if progress is not None and position % 1024 == 0 and position < sectors:
+                            progress(position, sectors)
             target.write(bytes((SIZE_REMAINDER - target.tell()) % SECTOR))
-    except (OSError, ValueError, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt):
         output.unlink(missing_ok=True)
         raise
     return len(ranges), sectors

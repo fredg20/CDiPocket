@@ -65,6 +65,17 @@ module pointing_device (
     bit signed [7:0] x_analog;
     bit signed [7:0] y_analog;
 
+    // A table preserves the signed response curve while sharing FPGA block RAM.
+    (* ramstyle = "M10K" *) reg signed [5:0] analog_delta [0:255];
+    initial begin
+        for (integer i = 0; i < 256; i = i + 1)
+            analog_delta[i] = 6'(deadzone_calc(8'(i)) / 6);
+    end
+    always_ff @(posedge clk) begin
+        x_analog <= 8'(analog_delta[mister_joystick_analog[7:0]]);
+        y_analog <= 8'(analog_delta[mister_joystick_analog[15:8]]);
+    end
+
     bit signed [7:0] x;
     bit signed [7:0] y;
 
@@ -129,13 +140,6 @@ module pointing_device (
         if (mister_joystick[2]) y = speed;
         if (mister_joystick[1]) x = -speed;
         if (mister_joystick[3]) y = -speed;
-
-        x_analog = mister_joystick_analog[7:0];
-        y_analog = mister_joystick_analog[15:8];
-
-        // map analog input to -18..+18 with a deadzone of 28x28
-        x_analog = deadzone_calc(x_analog) / 6;
-        y_analog = deadzone_calc(y_analog) / 6;
 
         // set mouse coordinates
         x_mouse = mouse_saturate(x_mouse_acc);

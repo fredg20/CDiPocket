@@ -7,7 +7,7 @@ Amber: loading or verifying the BIOS. Red: ROM transfer or memory verification e
 Place the three ROMs in Assets/cdi/common. The DVC firmware must be exactly 128 KiB.
 Save in the game, then use Quit to write the shared CD-i NVRAM to the card.
 
-Place a single-track CUE and its raw 2352-byte BIN or ISO in the same folder under Assets/cdi/common.
+Place a CUE and its single raw 2352-byte BIN or ISO in the same folder under Assets/cdi/common. The CUE can describe multiple data and audio tracks in the file.
 With the CD-i 200 BIOS, Autoplay starts a selected CUE directly. Disable Autoplay to use the Philips menu at the next startup.
-Convert multi-track CUEs and audio discs to CDIP. Autoplay starts recognized CD-i titles. Audio discs open in the Philips player.
+Convert CUEs that reference multiple files to CDIP. Autoplay starts recognized CD-i titles. Audio discs open in the Philips player.
 Use Load CD-i Disc in Core Settings to change discs during play.

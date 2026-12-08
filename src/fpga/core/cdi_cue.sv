@@ -1,4 +1,4 @@
-// Parse one raw CD-i track from a CUE and append its FILE name to the
+// Parse the tracks in one raw CUE file and append its FILE name to the
 // directory of the selected CUE in APF's Open File parameter buffer.
 module cdi_cue (
     input  wire        clk,
@@ -11,12 +11,20 @@ module cdi_cue (
     output wire        path_write,
     output wire [7:0]  path_index,
     output wire [7:0]  path_byte,
+    output wire        track_write,
+    output wire [6:0]  track_address,
+    output wire [77:0] track_record,
+    output reg  [6:0]  track_count = 0,
+    output wire [18:0] gap_sectors,
+    output reg  [18:0] last_index1 = 0,
+    output reg         has_data = 0,
+    output reg         first_track_data = 0,
     output reg         done = 0,
     output reg         valid = 0
 );
     typedef enum logic [3:0] {
         KEYWORD, FILENAME, FILE_GAP, FILE_TYPE, TRACK_NUMBER, TRACK_MODE,
-        INDEX_NUMBER, INDEX_TIME, PREGAP_TIME, LINE_END, METADATA
+        INDEX_NUMBER, INDEX_TIME, PREGAP_TIME, FLAGS_VALUE, LINE_END, METADATA
     } phase_t;
     phase_t phase = KEYWORD;
 
@@ -38,6 +46,22 @@ module cdi_cue (
     reg quoted_name = 0;
     reg has_file = 0, has_track = 0, has_index0 = 0, has_index1 = 0, has_pregap = 0;
     reg index_is_zero = 0;
+    reg [7:0] next_track_bcd = 1;
+    reg track_audio, track_dcp;
+    reg [18:0] prior_index1, index0, pregap, previous_gaps;
+    reg time_pending = 0, time_pregap;
+    reg [1:0] time_step;
+    reg [8:0] time_address;
+    reg [7:0] time_seconds_bcd;
+    reg [18:0] time_sector;
+    (* ramstyle = "M10K" *) reg [18:0] msf_sectors [0:511];
+    reg [18:0] time_term;
+    initial begin
+        for (integer i = 0; i < 512; i = i + 1)
+            msf_sectors[i] = 19'((((i >> 4) & 15) * 10 + (i & 15)) * (i < 256 ? 4500 : 75));
+    end
+    always @(posedge clk)
+        time_term <= msf_sectors[time_address];
     wire eof = cursor == file_bytes;
     wire [7:0] ch = eof ? 8'h0a : cue_word[31 - {cursor[1:0], 3'b000} -: 8];
     wire [7:0] upper = ch >= "a" && ch <= "z" ? ch & 8'hdf : ch;
@@ -55,6 +79,30 @@ module cdi_cue (
                         (end_name || (add_char && name_char_ok));
     assign path_index = name_index;
     assign path_byte = end_name ? 8'd0 : ch;
+
+    function automatic bit is_digit(input [7:0] digit);
+        return digit >= "0" && digit <= "9";
+    endfunction
+
+    wire time_valid = token_length == 8 && token[47:40] == ":" && token[23:16] == ":" &&
+                      is_digit(token[63:56]) && is_digit(token[55:48]) &&
+                      is_digit(token[39:32]) && is_digit(token[31:24]) &&
+                      is_digit(token[15:8]) && is_digit(token[7:0]) &&
+                      token[39:32] <= "5" && (token[15:8] < "7" ||
+                      (token[15:8] == "7" && token[7:0] <= "4"));
+    wire [6:0] frames = token[11:8] * 7'd10 + {3'd0, token[3:0]};
+    wire [18:0] file_track_start = has_index0 ? index0 : last_index1;
+    wire [19:0] total_gaps = {1'b0, previous_gaps} + {1'b0, pregap};
+    wire [19:0] disc_index1 = {1'b0, last_index1} + total_gaps;
+    wire [18:0] disc_track_start = file_track_start + previous_gaps;
+    wire [18:0] disc_file_start = file_track_start + total_gaps[18:0];
+    wire track_complete = has_index1 && !total_gaps[19] && !disc_index1[19];
+    wire track_keyword = consume && phase == KEYWORD && separator && token == "TRACK";
+    assign track_write = busy && !invalid && !time_pending && track_complete && (finishing || track_keyword);
+    assign track_address = track_count - 1'b1;
+    assign gap_sectors = total_gaps[18:0];
+    assign track_record = {track_audio, track_dcp, disc_track_start, disc_index1[18:0],
+                           disc_file_start, gap_sectors};
 
     always @(posedge clk) begin
         done <= 0;
@@ -76,11 +124,47 @@ module cdi_cue (
             has_index0 <= 0;
             has_index1 <= 0;
             has_pregap <= 0;
+            track_count <= 0;
+            next_track_bcd <= 1;
+            last_index1 <= 0;
+            prior_index1 <= 0;
+            pregap <= 0;
+            previous_gaps <= 0;
+            has_data <= 0;
+            first_track_data <= 0;
+            time_pending <= 0;
             valid <= 0;
         end else if (busy) begin
             word_ready <= !word_ready;
-            if (invalid || finishing) begin
-                valid <= !invalid && has_file && has_track && has_index1;
+            if (!invalid && time_pending) begin
+                // Add the minute and second contributions after their ROM reads.
+                if (time_step != 0) begin
+                    time_step <= time_step - 1'b1;
+                    if (time_step == 3)
+                        time_address <= {1'b1, time_seconds_bcd};
+                    else
+                        time_sector <= time_sector + time_term;
+                end else begin
+                    time_pending <= 0;
+                    if (time_pregap) begin
+                        invalid <= track_count == 1 ? time_sector != 0 && time_sector != 150 :
+                                   !track_audio && time_sector != 0;
+                        if (track_count != 1)
+                            pregap <= time_sector;
+                        has_pregap <= 1;
+                    end else begin
+                        invalid <= track_count == 1 ? time_sector != 0 :
+                            time_sector <= prior_index1 || (!index_is_zero && has_index0 && time_sector < index0);
+                        if (index_is_zero)
+                            index0 <= time_sector;
+                        else
+                            last_index1 <= time_sector;
+                        has_index0 <= has_index0 || index_is_zero;
+                        has_index1 <= !index_is_zero;
+                    end
+                end
+            end else if (invalid || finishing) begin
+                valid <= !invalid && has_file && has_track && track_complete;
                 busy <= 0;
                 done <= 1;
             end else if (consume) begin
@@ -130,7 +214,15 @@ module cdi_cue (
                                 phase <= FILENAME;
                             end
                             "TRACK": begin
-                                invalid <= !has_file || has_track || line_break;
+                                invalid <= !has_file || (has_track && !track_complete) || line_break;
+                                prior_index1 <= last_index1;
+                                previous_gaps <= gap_sectors;
+                                pregap <= 0;
+                                has_track <= 0;
+                                has_index0 <= 0;
+                                has_index1 <= 0;
+                                has_pregap <= 0;
+                                track_dcp <= 0;
                                 phase <= TRACK_NUMBER;
                             end
                             "INDEX": begin
@@ -138,8 +230,12 @@ module cdi_cue (
                                 phase <= INDEX_NUMBER;
                             end
                             "PREGAP": begin
-                                invalid <= !has_track || has_pregap || has_index0 || has_index1 || line_break;
+                                invalid <= !has_track || has_pregap || has_index1 || line_break;
                                 phase <= PREGAP_TIME;
+                            end
+                            "FLAGS": begin
+                                invalid <= !has_track || line_break;
+                                phase <= FLAGS_VALUE;
                             end
                             "REM", "TITLE", "PERFORMER", "SONGWRITER",
                             "CATALOG", "ISRC", "CDTEXTFILE":
@@ -151,11 +247,19 @@ module cdi_cue (
                             has_file <= 1;
                         end
                         TRACK_NUMBER: begin
-                            invalid <= (token != "01" && token != "1") || line_break;
+                            invalid <= track_count == 99 || line_break ||
+                                (token != {80'd0, 4'h3, next_track_bcd[7:4], 4'h3, next_track_bcd[3:0]} &&
+                                 (next_track_bcd[7:4] != 0 || token != {88'd0, 4'h3, next_track_bcd[3:0]}));
+                            track_count <= track_count + 1'b1;
+                            next_track_bcd <= next_track_bcd + (next_track_bcd[3:0] == 9 ? 8'd7 : 8'd1);
                             phase <= TRACK_MODE;
                         end
                         TRACK_MODE: begin
-                            invalid <= token != "CDI/2352" && token != "MODE2/2352";
+                            invalid <= token != "AUDIO" && token != "CDI/2352" && token != "MODE2/2352";
+                            track_audio <= token == "AUDIO";
+                            has_data <= has_data || token != "AUDIO";
+                            if (track_count == 1)
+                                first_track_data <= token != "AUDIO";
                             has_track <= 1;
                         end
                         INDEX_NUMBER: begin
@@ -164,14 +268,18 @@ module cdi_cue (
                                        (has_index0 || (token != "00" && token != "0")));
                             phase <= INDEX_TIME;
                         end
-                        INDEX_TIME: begin
-                            invalid <= token != "00:00:00";
-                            has_index0 <= has_index0 || index_is_zero;
-                            has_index1 <= !index_is_zero;
+                        INDEX_TIME, PREGAP_TIME: begin
+                            invalid <= !time_valid;
+                            time_pending <= 1;
+                            time_pregap <= phase == PREGAP_TIME;
+                            time_sector <= {12'd0, frames};
+                            time_address <= {1'b0, token[59:56], token[51:48]};
+                            time_seconds_bcd <= {token[35:32], token[27:24]};
+                            time_step <= 3;
                         end
-                        PREGAP_TIME: begin
-                            invalid <= token != "00:00:00" && token != "00:02:00";
-                            has_pregap <= 1;
+                        FLAGS_VALUE: begin
+                            invalid <= token != "DCP";
+                            track_dcp <= 1;
                         end
                         default: invalid <= 1;
                     endcase

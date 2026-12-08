@@ -30,9 +30,17 @@ En **0.5.3**, sélectionner le disque à l’ouverture du cœur. Avec le BIOS CD
 | --- | --- |
 | CUE monopiste avec BIN | Sélectionner le CUE avec une piste `CDI/2352` ou `MODE2/2352` et `INDEX 01 00:00:00`. Placer le BIN à côté du CUE. La 0.5.2 permet aussi de sélectionner directement le BIN brut. |
 | CUE monopiste avec ISO brut | À partir de la 0.5.3, sélectionner le CUE qui référence l’ISO Mode 2 à secteurs de 2 352 octets. Garder les deux fichiers dans le même dossier. |
-| Disque multipiste ou CD audio | Convertir le CUE et les fichiers qu’il référence en CDIP, puis sélectionner le fichier `.cdip`. |
+| CUE multipiste avec un seul BIN | Convertir le CUE en CDIP. La lecture directe est en développement pour la 0.5.4-dev.6. Le banc couvre un BIN brut de 2 352 octets par secteur avec des pistes `CDI/2352`, `MODE2/2352` et `AUDIO`, ainsi que les `INDEX 00`, `INDEX 01` et les préintervalles audio `PREGAP`. |
+| CUE qui référence plusieurs fichiers | Convertir le CUE et les fichiers qu’il référence en CDIP, puis sélectionner le fichier `.cdip`. |
+| CD-i Ready | Convertir le CUE avec tous ses BIN. Le convertisseur préserve le premier `INDEX 00`, remet en clair les secteurs Mode 2 brouillés du jeu et conserve la table des pistes audio. Conversion vérifiée sur *Accelerator (Europe)*. |
 
-Le [convertisseur CUE vers CDIP](tools/cue_to_cdip.py) utilise Python 3.10 ou plus récent. Par défaut, le CDIP est créé à côté du CUE.
+Dans le **Convertisseur CDIP** pour Windows, choisis le CUE, puis clique sur **Convertir**. Le CDIP est créé à côté du CUE par défaut. Tu peux choisir un autre emplacement, puis ouvrir son dossier depuis l’application. Pour lancer [l’interface depuis les sources](tools/cdip_converter.py), utilise Python 3.10 ou plus récent avec Tkinter.
+
+```powershell
+pythonw tools/cdip_converter.py
+```
+
+Le [convertisseur en ligne de commande](tools/cue_to_cdip.py) fonctionne aussi avec Python 3.10 ou plus récent.
 
 ```sh
 python tools/cue_to_cdip.py "Mon disque.cue"
@@ -48,12 +56,11 @@ Pour changer de disque pendant une partie, utiliser **Load CD-i Disc**. Le lecte
 
 ## Essais sur la Pocket
 
+- **0.5.4-dev.5**. *Accelerator (Europe)*, converti de CD-i Ready en CDIP, démarre directement en **PAL (50 Hz)** avec **Autoplay**. La première course se joue avec la musique.
 - **0.5.3**. Le chargement CUE/ISO a été confirmé avec *Tetris (1992)(Philips)(EU-US)[!]* et un deuxième jeu sur le bitstream de la 0.5.3-dev.11 repris dans cette version.
 - **0.5.3-dev.10**. Le CUE/BIN de *Tetris (USA, Europe)* a lancé le jeu directement en **NTSC (60 Hz)**.
 - **0.5.2**. Les mires DVC NTSC et PAL atteignent leur fin normale avec une image et un son continus, y compris après un démarrage à froid en PAL. La lecture, le saut de piste et l’arrêt fonctionnent sur un CD audio et sur un disque mixte vidéo et CD audio au format CDIP. La sauvegarde de *Link – The Faces of Evil* se recharge après **Quit** et relance, ainsi qu’après le passage d’**Auto** à **PAL (50 Hz)**.
 - **Prototype DVC 0.3.15**. Plusieurs scènes de *Space Ace* ont été vérifiées, y compris un nouvel essai après un échec.
-
-La prise en charge native des CUE multipistes reste à faire.
 
 ## Compilation
 

@@ -320,6 +320,8 @@ module cdi_pocket_disc_tb;
         reg [15:0] expected, crc;
         reg [31:0] dword;
         start_frames = frames;
+        if (dut.cue_disc)
+            wait (dut.track_ready);
         tick();
         wait(frames == start_frames + 1);
         for (integer i = 0; i < 1176; i = i + 1) begin
@@ -383,12 +385,13 @@ module cdi_pocket_disc_tb;
     end
 
     initial begin
-        bit boot_from_cue, boot_from_cdip, boot_from_iso, boot_from_pvd, boot_playable;
+        bit boot_from_cue, boot_from_cdip, boot_from_iso, boot_from_pvd, boot_playable, boot_mixed;
         integer pvd_version;
         reg [31:0] boot_size;
         string track_filename, track_mode;
         boot_from_iso = $test$plusargs("STARTUP_ISO");
-        boot_from_cue = boot_from_iso || $test$plusargs("STARTUP_CUE");
+        boot_mixed = $test$plusargs("STARTUP_MIXED_CUE");
+        boot_from_cue = boot_from_iso || boot_mixed || $test$plusargs("STARTUP_CUE");
         boot_from_cdip = $test$plusargs("STARTUP_CDIP");
         boot_from_pvd = $value$plusargs("STARTUP_PVD=%d", pvd_version);
         boot_playable = boot_from_cue || (boot_from_pvd && (pvd_version == NATIVE_PVD || pvd_version == BRIDGE_PVD));
@@ -417,6 +420,12 @@ module cdi_pocket_disc_tb;
                         "  TRACK 01 ", track_mode, "\r\n    INDEX 01 00:00:00\r\n"};
             if (boot_from_iso)
                 cue_text = {"CATALOG 0000000000000\r\n", cue_text};
+            if (boot_mixed)
+                cue_text = {"FILE \"Startup.bin\" BINARY\n",
+                    "TRACK 01 MODE2/2352\nFLAGS DCP\nINDEX 01 00:00:00\n",
+                    "TRACK 02 MODE2/2352\nFLAGS DCP\nINDEX 00 00:00:02\nINDEX 01 00:00:03\n",
+                    "TRACK 03 AUDIO\nINDEX 00 00:00:05\nINDEX 01 00:00:06\n",
+                    "TRACK 04 AUDIO\nPREGAP 00:00:02\nINDEX 01 00:00:08"};
             boot_size = cue_text.len();
         end else if (boot_from_cdip) begin
             filename = "/Assets/cdi/common/Startup Audio (USA).cdip";
@@ -453,6 +462,35 @@ module cdi_pocket_disc_tb;
             if (!mounted || mount || !disc_prefers_ntsc || open_requests != 1)
                 $fatal(1, "Boot CUE was not available at player startup");
             restart_player(1);
+            if (boot_mixed) begin
+                jump(32'hffff0000);
+                for (integer i = 0; i < 21; i = i + 1) begin
+                    case (i / 3)
+                        0: check_frame(-1, 0, {24'h610001, 16'd0, bcd(i), 8'd0, 24'h000200});
+                        1: check_frame(-1, 0, {24'h610002, 16'd0, bcd(i), 8'd0, 24'h000203});
+                        2: check_frame(-1, 0, {24'h010003, 16'd0, bcd(i), 8'd0, 24'h000206});
+                        3: check_frame(-1, 0, {24'h010004, 16'd0, bcd(i), 8'd0, 24'h000210});
+                        4: check_frame(-1, 0, {24'h0100a0, 16'd0, bcd(i), 8'd0, 24'h012000});
+                        5: check_frame(-1, 0, {24'h0100a1, 16'd0, bcd(i), 8'd0, 24'h040000});
+                        6: check_frame(-1, 0, {24'h0100a2, 16'd0, bcd(i), 8'd0, 24'h000212});
+                        default: $fatal(1, "Unexpected TOC point");
+                    endcase
+                end
+                jump(152);
+                cache_idle();
+                check_frame(2, 0, 80'h61020000000100000202);
+                jump(155);
+                cache_idle();
+                check_frame(5, 0, 80'h01030000000100000205);
+                jump(158);
+                check_frame(-1, 0, 80'h01040000000200000208);
+                check_frame(-1, 0, 80'h01040000000100000209);
+                cache_idle();
+                check_frame(8, 0, 80'h01040100000000000210);
+                if (open_requests != 1) $fatal(1, "Mixed CUE reopened its BIN");
+                $display("PASS: one BIN, four CUE tracks, Q and TOC, stored and generated gaps");
+                $finish;
+            end
             jump(159);
             cache_idle();
             check_frame(9, 0, 80'h41010100000900000209);
@@ -678,14 +716,14 @@ module cdi_pocket_disc_tb;
         reload(cue_text.len());
         repeat (2000) @(negedge clk);
         tick();
-        if (mounted || disc_region_valid || open_requests != 2)
-            $fatal(1, "Unsupported multi-track CUE mounted a partial disc");
+        if (mounted || disc_region_valid || open_requests != 3)
+            $fatal(1, "CUE with a track beyond the BIN mounted");
 
         filename = "/Assets/cdi/common/Game.bin";
         cue_text = "";
         reload(DISC_SECTORS * SECTOR_BYTES);
         check_auto_mount(0);
-        if (open_requests != 2)
+        if (open_requests != 3)
             $fatal(1, "BIN selected directly tried to open a referenced file");
 
         // Eject with a read already in flight. The host can finish that read,

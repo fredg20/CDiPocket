@@ -1,4 +1,4 @@
-// A raw BIN, selected directly or through a CUE, carries one MODE2 track.
+// A raw BIN carries one MODE2 track unless its CUE provides a track table.
 // A .cdip image also carries the Q subchannel and the TOC frames.
 module cdi_pocket_disc #(
     parameter [5:0] MOUNT_DELAY = 30
@@ -99,6 +99,8 @@ module cdi_pocket_disc #(
     reg media_changed_host = 0, preparing_host = 0, ntsc_host = 0;
     reg startup_published = 0, published_playable = 0;
     reg [18:0] published_sectors = 0;
+    reg [18:0] published_file_sectors = 0;
+    reg [6:0] published_cue_tracks = 0;
     reg [8:0] published_toc_frames = 12;
     reg published_packed = 0, published_audio = 0, published_ntsc = 0;
     wire disc_updated = slot_update && slot_update_id == SLOT;
@@ -123,6 +125,8 @@ module cdi_pocket_disc #(
     reg [2:0] request_sectors = 0;
     wire request_host;
     synch_3 request_sync(.i(request), .o(request_host), .clk(host_clk));
+    wire [13:0] cache_group_bytes = packed_host ? 14'(4 * PACKED_BYTES) : 14'(4 * SECTOR_BYTES);
+    wire [30:0] cache_group_offset = request_group * cache_group_bytes;
     reg response = 0;
     reg response_ok = 0;
     wire response_core, host_ready_cdi;
@@ -168,6 +172,15 @@ module cdi_pocket_disc #(
 
     // Keep all APF reads word-sized. Read a partial CUE tail as the last
     // four bytes of the file and discard the overlapping bytes.
+    wire cue_track_write, cue_has_data, cue_first_track_data;
+    wire [6:0] cue_track_address, cue_track_count;
+    wire [77:0] cue_track_record;
+    wire [18:0] cue_gap_sectors, cue_last_index1;
+    reg [77:0] cue_track_ram [0:127];
+    always @(posedge host_clk)
+        if (cue_track_write)
+            cue_track_ram[cue_track_address] <= cue_track_record;
+
     wire tail_read = read_kind == READ_CUE_TAIL;
     wire [1:0] tail_overlap = 2'd0 - image_size[1:0];
     cdi_cue cue (
@@ -176,6 +189,9 @@ module cdi_pocket_disc #(
         .load_data(tail_read ? bridge_data << {tail_overlap, 3'b000} : bridge_data),
         .start(parse_cue), .file_bytes(image_size[12:0]), .directory_length,
         .path_write(append_byte), .path_index(append_index), .path_byte(append_data),
+        .track_write(cue_track_write), .track_address(cue_track_address), .track_record(cue_track_record),
+        .track_count(cue_track_count), .gap_sectors(cue_gap_sectors), .last_index1(cue_last_index1),
+        .has_data(cue_has_data), .first_track_data(cue_first_track_data),
         .done(cue_done), .valid(cue_valid)
     );
 
@@ -183,6 +199,7 @@ module cdi_pocket_disc #(
     reg opened_size_seen = 0;
     reg [23:0] size_wait_ticks = 0;
     wire bin_slot_updated = slot_update && slot_update_id == CUE_BIN_SLOT;
+    wire [19:0] cue_sectors_total = {1'b0, divide_next[18:0]} + {1'b0, cue_gap_sectors};
 
     reg [31:0] packed_magic, packed_sectors, packed_toc_frames, packed_audio_flag;
     reg pvd_form1, pvd_native, pvd_bridge, pvd_cd_rtos, pvd_has_application;
@@ -280,8 +297,7 @@ module cdi_pocket_disc #(
                     host_state <= queued_size == 0 ? HOST_PUBLISH : HOST_GETFILE_START;
                 end else if (request_host != response) begin
                     target_slot <= cue_host ? CUE_BIN_SLOT : SLOT;
-                    target_offset <= packed_host ? HEADER_BYTES + request_group * (4 * PACKED_BYTES)
-                                                : request_group * (4 * SECTOR_BYTES);
+                    target_offset <= {1'b0, cache_group_offset} + (packed_host ? HEADER_BYTES : 0);
                     target_length <= packed_host ? request_sectors * PACKED_BYTES : request_sectors * SECTOR_BYTES;
                     words_received <= 0;
                     read_kind <= READ_SECTORS;
@@ -344,6 +360,17 @@ module cdi_pocket_disc #(
                         target_length <= HEADER_BYTES;
                         words_received <= 0;
                         host_state <= HOST_START;
+                    end else if (cue_host) begin
+                        if (divide_remainder == 0 && divide_next[31:19] == 0 &&
+                            divide_next[18:0] > cue_last_index1 && cue_sectors_total <= 20'(MAX_SECTORS)) begin
+                            disc_sectors_host <= cue_sectors_total[18:0];
+                            published_file_sectors <= divide_next[18:0];
+                            toc_frames_host <= 9'(cue_track_count) * 9'd3 + 9'd9;
+                            audio_disc_host <= !cue_has_data;
+                            if (!cue_has_data)
+                                ntsc_host <= 0;
+                        end
+                        host_state <= HOST_PUBLISH;
                     end else begin
                         disc_sectors_host <= divide_remainder == 0 && divide_next <= MAX_SECTORS ? divide_next[18:0] : 19'd0;
                         host_state <= HOST_PUBLISH;
@@ -447,8 +474,11 @@ module cdi_pocket_disc #(
             HOST_PUBLISH: begin
                 if (!media_queued && !new_media) begin
                     startup_published <= 1;
-                    published_playable <= disc_sectors_host != 0 && (cue_host || pvd_playable);
+                    published_playable <= disc_sectors_host != 0 && ((cue_host && cue_first_track_data) || pvd_playable);
                     published_sectors <= disc_sectors_host;
+                    if (!cue_host)
+                        published_file_sectors <= disc_sectors_host;
+                    published_cue_tracks <= cue_host ? cue_track_count : 7'd0;
                     published_toc_frames <= toc_frames_host;
                     published_packed <= packed_host;
                     published_audio <= audio_disc_host;
@@ -463,7 +493,8 @@ module cdi_pocket_disc #(
     end
 
     reg seen_media = 0;
-    reg [18:0] disc_sectors = 0;
+    reg [18:0] disc_sectors = 0, file_sectors = 0;
+    reg [6:0] cue_tracks = 0;
     reg packed_disc = 0;
     reg [8:0] toc_frames = 12;
     reg [5:0] mount_ticks = 0;
@@ -473,24 +504,102 @@ module cdi_pocket_disc #(
     reg filling = 0, discard_fill = 0, retry_wait = 0;
     reg reading = 0, toc = 0;
     reg [18:0] position = 0;
-    wire [18:0] file_sector = position - FIRST_LBA;
+    reg [6:0] cue_toc_point = 0, track_scan_index = 0;
+    reg [1:0] cue_toc_repeat = 0;
+    typedef enum logic [2:0] {SCAN_WAIT, SCAN_COMPARE, TRACK_WAIT, TRACK_GAP,
+                              TRACK_FILE, TRACK_INDEX, TRACK_REVERSE, TRACK_READY} track_state_t;
+    track_state_t track_state = SCAN_WAIT;
+    wire track_ready = track_state == TRACK_READY;
+    reg [77:0] cue_track;
+    wire [6:0] track_read_address = toc ? cue_toc_point : track_scan_index;
+    always @(posedge clk)
+        cue_track <= cue_track_ram[track_read_address];
+    wire [18:0] scanned_start = cue_track[75:57];
+    wire [18:0] scanned_index1 = cue_track[56:38];
+    wire [18:0] disc_sector = position - FIRST_LBA;
+    wire cue_disc = cue_tracks != 0;
+    reg track_synthetic_gap, track_before_index1;
+    reg [18:0] track_file_sector, track_relative_time;
+    wire synthetic_gap = cue_disc && track_synthetic_gap;
+    wire [18:0] file_sector = cue_disc ? track_file_sector : disc_sector;
     wire [16:0] group = file_sector[18:2];
     wire current_hit = cache_valid[group[0]] && cache_group[group[0]] == group;
     wire [16:0] wanted_group = group + {16'd0, current_hit};
     wire wanted_hit = cache_valid[wanted_group[0]] &&
                       cache_group[wanted_group[0]] == wanted_group;
-    wire [18:0] sectors_left = disc_sectors - {wanted_group, 2'b00};
-    wire in_track = position >= FIRST_LBA && file_sector < disc_sectors;
+    wire [18:0] sectors_left = file_sectors - {wanted_group, 2'b00};
+    wire in_track = position >= FIRST_LBA && disc_sector < disc_sectors;
     wire media_pending = host_ready_cdi && startup_sync[2] && media_changed != seen_media;
     wire starting_with_playable_disc = !initial_media_ready && published_playable;
     assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
     assign playable_disc_loaded = disc_playable && disc_region_valid;
-    reg streaming = 0, frame_toc = 0, frame_packed = 0;
+    reg streaming = 0, frame_toc = 0, frame_packed = 0, frame_silence = 0;
     reg [10:0] frame_word = 0;
     reg [5:0] word_clock = 0;
     reg [8:0] toc_frame = 0;
     wire start_frame = sector_tick && !streaming && reading && !seek && !stop &&
-                       !media_pending && !preparing && mounted && (toc || (in_track && current_hit));
+                       !media_pending && !preparing && mounted && (!cue_disc || track_ready) &&
+                       (toc || (in_track && (synthetic_gap || current_hit)));
+
+    // Scan the synchronous track RAM, then reuse the comparison subtractor
+    // for mapping the file sector and measuring the distance to INDEX 01.
+    reg [18:0] track_subtrahend;
+    always @* begin
+        case (track_state)
+            SCAN_COMPARE: track_subtrahend = scanned_start;
+            TRACK_GAP: track_subtrahend = cue_track[37:19];
+            TRACK_FILE: track_subtrahend = cue_track[18:0];
+            TRACK_REVERSE: track_subtrahend = disc_sector;
+            default: track_subtrahend = scanned_index1;
+        endcase
+    end
+    wire [18:0] track_minuend = track_state == TRACK_REVERSE ? scanned_index1 : disc_sector;
+    wire [19:0] track_difference = {1'b0, track_minuend} - {1'b0, track_subtrahend};
+    always @(posedge clk) begin
+        if (!run || media_pending || preparing || seek || start_frame) begin
+            track_state <= SCAN_WAIT;
+            track_scan_index <= 0;
+        end else if (cue_disc && reading) begin
+            case (track_state)
+                SCAN_WAIT: track_state <= SCAN_COMPARE;
+                SCAN_COMPARE: begin
+                    if (toc) begin
+                        track_state <= TRACK_READY;
+                    end else if (track_scan_index == cue_tracks || track_difference[19]) begin
+                        if (track_scan_index != 0)
+                            track_scan_index <= track_scan_index - 1'b1;
+                        track_state <= TRACK_WAIT;
+                    end else begin
+                        track_scan_index <= track_scan_index + 1'b1;
+                        track_state <= SCAN_WAIT;
+                    end
+                end
+                TRACK_WAIT: track_state <= TRACK_GAP;
+                TRACK_GAP: begin
+                    track_synthetic_gap <= track_difference[19];
+                    track_state <= TRACK_FILE;
+                end
+                TRACK_FILE: begin
+                    track_file_sector <= track_difference[18:0];
+                    track_state <= TRACK_INDEX;
+                end
+                TRACK_INDEX: begin
+                    track_before_index1 <= track_difference[19];
+                    if (track_difference[19]) begin
+                        track_state <= TRACK_REVERSE;
+                    end else begin
+                        track_relative_time <= track_difference[18:0];
+                        track_state <= TRACK_READY;
+                    end
+                end
+                TRACK_REVERSE: begin
+                    track_relative_time <= track_difference[18:0];
+                    track_state <= TRACK_READY;
+                end
+                default: ;
+            endcase
+        end
+    end
 
     always @(posedge clk) begin
         mount <= 0;
@@ -517,6 +626,8 @@ module cdi_pocket_disc #(
                 startup_disc_playable <= 0;
             end
             disc_sectors <= published_sectors;
+            file_sectors <= published_file_sectors;
+            cue_tracks <= published_cue_tracks;
             packed_disc <= published_packed;
             toc_frames <= published_toc_frames;
             audio_disc <= published_audio;
@@ -557,8 +668,9 @@ module cdi_pocket_disc #(
             cache_valid <= 0;
             discard_fill <= filling && response_core != request;
         end else if (run && mounted && reading && !toc && in_track &&
+                     (!cue_disc || (track_ready && !synthetic_gap)) &&
                      !filling && !retry_wait && !wanted_hit &&
-                     {wanted_group, 2'b00} < disc_sectors &&
+                     {wanted_group, 2'b00} < file_sectors &&
                      !(streaming && cache_read_addr[12] == wanted_group[0]) &&
                      !seek && !stop) begin
             request_group <= wanted_group;
@@ -575,48 +687,92 @@ module cdi_pocket_disc #(
             toc <= seek_lba == TOC_LBA;
             position <= seek_lba < 450000 ? seek_lba[18:0] : 19'h7ffff;
             toc_frame <= 0;
+            cue_toc_point <= 0;
+            cue_toc_repeat <= 0;
         end else if (start_frame) begin
-            if (toc)
+            if (toc) begin
                 toc_frame <= toc_frame == toc_frames - 1'b1 ? 9'd0 : toc_frame + 1'b1;
-            else
+                if (cue_toc_repeat == 2) begin
+                    cue_toc_point <= toc_frame == toc_frames - 1'b1 ? 7'd0 : cue_toc_point + 1'b1;
+                    cue_toc_repeat <= 0;
+                end else begin
+                    cue_toc_repeat <= cue_toc_repeat + 1'b1;
+                end
+            end else begin
                 position <= position + 1'b1;
+            end
         end
     end
 
-    // Convert the Q times during the payload. MIN/SEC are computed in BCD
-    // with small subtractors instead of putting a divider on the data path.
-    reg [18:0] relative_left = 0, absolute_left = 0;
-    reg [7:0] relative_min = 0, relative_sec = 0, absolute_min = 0, absolute_sec = 0;
+    // Convert both Q times with one subtractor while the sector payload is sent.
+    typedef enum logic [2:0] {MSF_IDLE, MSF_ABSOLUTE, MSF_ABSOLUTE_SAVE,
+                              MSF_RELATIVE, MSF_RELATIVE_SAVE} msf_state_t;
+    msf_state_t msf_state = MSF_IDLE;
+    reg [18:0] relative_time, msf_left;
+    reg [7:0] msf_minutes, msf_seconds;
+    reg [23:0] q_relative, q_computed_absolute;
     reg [7:0] q_control = 0, q_track = 0, q_index = 0;
     reg q_fixed_time = 0;
     reg [23:0] q_fixed_msf = 0;
     function automatic [7:0] bcd_increment(input [7:0] bcd);
         bcd_increment = bcd + (bcd[3:0] == 9 ? 8'd7 : 8'd1);
     endfunction
-    function automatic [7:0] frame_bcd(input [6:0] frames);
-        reg [6:0] tens;
-        reg [6:0] units;
-        begin
-            tens = frames / 7'd10;
-            units = frames - tens * 7'd10;
-            frame_bcd = {tens[3:0], units[3:0]};
+    wire cue_toc_track = cue_toc_point < cue_tracks;
+    wire [6:0] cue_q_number = !toc ? track_scan_index + 1'b1 : cue_toc_track ? cue_toc_point + 1'b1 : cue_tracks;
+    // These values are consumed well after the lookup, during subchannel transmission.
+    (* ramstyle = "M10K" *) reg [7:0] frame_bcd_table [0:127];
+    (* ramstyle = "M10K" *) reg [7:0] track_bcd_table [0:127];
+    reg [7:0] cue_q_bcd, msf_frames;
+    initial begin
+        for (integer i = 0; i < 128; i = i + 1) begin
+            frame_bcd_table[i] = {4'(i / 10), 4'(i % 10)};
+            track_bcd_table[i] = {4'(i / 10), 4'(i % 10)};
         end
-    endfunction
+    end
+    always @(posedge clk) begin
+        cue_q_bcd <= track_bcd_table[cue_q_number];
+        msf_frames <= frame_bcd_table[msf_left[6:0]];
+    end
+    wire [1:0] cue_q_flags = cue_track[77:76];
+    wire [7:0] cue_q_control = 8'h01 | (cue_q_flags[1] ? 8'h00 : 8'h40) |
+                              (cue_q_flags[0] ? 8'h20 : 8'h00);
+    wire msf_minutes_left = msf_left >= 19'd4500;
+    wire [18:0] msf_step = msf_minutes_left ? 19'd4500 : 19'd75;
+    wire [18:0] toc_absolute_sector = (cue_disc && cue_toc_track ? scanned_index1 : disc_sectors) + FIRST_LBA;
 
     always @(posedge clk) begin
         if (start_frame && !packed_disc) begin
-            relative_left <= toc ? {10'd0, toc_frame} : file_sector;
-            absolute_left <= toc ? disc_sectors + FIRST_LBA : position;
-            relative_min <= 0;
-            relative_sec <= 0;
-            absolute_min <= 0;
-            absolute_sec <= 0;
+            relative_time <= toc ? {10'd0, toc_frame} : disc_sector;
+            msf_left <= toc ? toc_absolute_sector : position;
+            msf_minutes <= 0;
+            msf_seconds <= 0;
+            msf_state <= MSF_ABSOLUTE;
             q_control <= !toc || toc_frame < 3 ? 8'h41 : 8'h01;
             q_track <= toc ? 8'd0 : 8'd1;
             q_index <= 1;
             q_fixed_time <= toc && toc_frame < 9;
             q_fixed_msf <= 24'h000200;
-            if (toc && toc_frame >= 3) begin
+            if (cue_disc) begin
+                q_control <= !toc || cue_toc_track ? cue_q_control : 8'h01;
+                q_track <= toc ? 8'd0 : cue_q_bcd;
+                q_fixed_time <= 0;
+                if (!toc) begin
+                    q_index <= {7'd0, !track_before_index1};
+                    relative_time <= track_relative_time;
+                end else if (cue_toc_track) begin
+                    q_index <= cue_q_bcd;
+                end else if (cue_toc_point == cue_tracks) begin
+                    q_index <= 8'ha0;
+                    q_fixed_time <= 1;
+                    q_fixed_msf <= audio_disc ? 24'h010000 : 24'h012000;
+                end else if (cue_toc_point == cue_tracks + 1'b1) begin
+                    q_index <= 8'ha1;
+                    q_fixed_time <= 1;
+                    q_fixed_msf <= {cue_q_bcd, 16'd0};
+                end else begin
+                    q_index <= 8'ha2;
+                end
+            end else if (toc && toc_frame >= 3) begin
                 if (toc_frame < 6) begin
                     q_index <= 8'ha0;
                     q_fixed_msf <= 24'h012000;
@@ -626,45 +782,64 @@ module cdi_pocket_disc #(
                 end else
                     q_index <= 8'ha2;
             end
-        end else if (streaming) begin
-            if (relative_left >= 4500) begin
-                relative_left <= relative_left - 19'd4500;
-                relative_min <= bcd_increment(relative_min);
-            end else if (relative_left >= 75) begin
-                relative_left <= relative_left - 19'd75;
-                relative_sec <= bcd_increment(relative_sec);
-            end
-            if (absolute_left >= 4500) begin
-                absolute_left <= absolute_left - 19'd4500;
-                absolute_min <= bcd_increment(absolute_min);
-            end else if (absolute_left >= 75) begin
-                absolute_left <= absolute_left - 19'd75;
-                absolute_sec <= bcd_increment(absolute_sec);
-            end
+        end else if (streaming && !frame_packed) begin
+            case (msf_state)
+                MSF_ABSOLUTE, MSF_RELATIVE: begin
+                    if (msf_left >= 19'd75) begin
+                        msf_left <= msf_left - msf_step;
+                        if (msf_minutes_left)
+                            msf_minutes <= bcd_increment(msf_minutes);
+                        else
+                            msf_seconds <= bcd_increment(msf_seconds);
+                    end else begin
+                        msf_state <= msf_state == MSF_ABSOLUTE ? MSF_ABSOLUTE_SAVE : MSF_RELATIVE_SAVE;
+                    end
+                end
+                MSF_ABSOLUTE_SAVE: begin
+                    q_computed_absolute <= {msf_minutes, msf_seconds, msf_frames};
+                    msf_left <= relative_time;
+                    msf_minutes <= 0;
+                    msf_seconds <= 0;
+                    msf_state <= MSF_RELATIVE;
+                end
+                MSF_RELATIVE_SAVE: begin
+                    q_relative <= {msf_minutes, msf_seconds, msf_frames};
+                    msf_state <= MSF_IDLE;
+                end
+                default: ;
+            endcase
         end
     end
 
-    function automatic [15:0] crc_q_byte(input [15:0] crc, input [7:0] data);
+    function automatic [15:0] crc_q_term(input [7:0] data);
         reg [15:0] next_crc;
         begin
-            next_crc = crc ^ {data, 8'd0};
+            next_crc = {data, 8'd0};
             for (integer i = 0; i < 8; i = i + 1)
                 next_crc = (next_crc << 1) ^ (next_crc[15] ? 16'h1021 : 16'd0);
-            crc_q_byte = next_crc;
+            crc_q_term = next_crc;
         end
     endfunction
     reg [15:0] q_crc = 0;
     reg [7:0] q_byte;
-    wire [23:0] q_absolute = q_fixed_time ? q_fixed_msf :
-                              {absolute_min, absolute_sec, frame_bcd(absolute_left[6:0])};
+    (* ramstyle = "M10K" *) reg [15:0] q_crc_table [0:255];
+    reg [15:0] q_crc_lookup;
+    initial begin
+        for (integer i = 0; i < 256; i = i + 1)
+            q_crc_table[i] = crc_q_term(8'(i));
+    end
+    // Q bytes stay stable between consecutive word enables.
+    always @(posedge clk)
+        q_crc_lookup <= q_crc_table[q_crc[15:8] ^ q_byte];
+    wire [23:0] q_absolute = q_fixed_time ? q_fixed_msf : q_computed_absolute;
     always @* begin
         case (frame_word)
             SECTOR_WORDS + 0: q_byte = q_control;
             SECTOR_WORDS + 1: q_byte = q_track;
             SECTOR_WORDS + 2: q_byte = q_index;
-            SECTOR_WORDS + 3: q_byte = relative_min;
-            SECTOR_WORDS + 4: q_byte = relative_sec;
-            SECTOR_WORDS + 5: q_byte = frame_bcd(relative_left[6:0]);
+            SECTOR_WORDS + 3: q_byte = q_relative[23:16];
+            SECTOR_WORDS + 4: q_byte = q_relative[15:8];
+            SECTOR_WORDS + 5: q_byte = q_relative[7:0];
             SECTOR_WORDS + 7: q_byte = q_absolute[23:16];
             SECTOR_WORDS + 8: q_byte = q_absolute[15:8];
             SECTOR_WORDS + 9: q_byte = q_absolute[7:0];
@@ -690,6 +865,7 @@ module cdi_pocket_disc #(
             streaming <= 1;
             frame_toc <= toc;
             frame_packed <= packed_disc;
+            frame_silence <= !toc && synthetic_gap;
             frame_word <= 0;
             word_clock <= 0;
             q_crc <= 0;
@@ -705,7 +881,7 @@ module cdi_pocket_disc #(
                     frame_word <= frame_word + 1'b1;
                     cd_data_valid <= 1;
                     if (!frame_toc && frame_word < cache_end) begin
-                        cd_data <= frame_word[0] ? cache_word[15:0] : cache_word[31:16];
+                        cd_data <= frame_silence ? 16'd0 : frame_word[0] ? cache_word[15:0] : cache_word[31:16];
                         if (frame_word[0] && frame_word != cache_end - 1'b1)
                             cache_read_addr <= cache_read_addr + 1'b1;
                     end else if (frame_packed) begin
@@ -718,7 +894,7 @@ module cdi_pocket_disc #(
                     end else begin
                         cd_data <= {8'd0, q_byte};
                         if (frame_word >= SECTOR_WORDS && frame_word < SECTOR_WORDS + 10)
-                            q_crc <= crc_q_byte(q_crc, q_byte);
+                            q_crc <= {q_crc[7:0], 8'd0} ^ q_crc_lookup;
                     end
                 end
             end
