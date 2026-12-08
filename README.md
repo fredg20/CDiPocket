@@ -1,4 +1,4 @@
-# Philips CDi 1.0 pour Analogue Pocket
+# Philips CDi pour Analogue Pocket
 
 **Philips CDi** est un cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **1.0** prend en charge la cartouche vidéo numérique (DVC), les CD audio, le démarrage automatique des jeux compatibles et les sauvegardes par disque. [Versions GitHub](https://github.com/fredg20/CDiPocket/releases)
 
