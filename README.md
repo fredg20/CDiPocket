@@ -1,11 +1,22 @@
 # Philips CDi pour Analogue Pocket
 
-**Philips CDi** est un cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **1.0** prend en charge la cartouche vidéo numérique (DVC), les CD audio, le démarrage automatique des jeux compatibles et les sauvegardes par disque. [Versions GitHub](https://github.com/fredg20/CDiPocket/releases)
+**Philips CDi** est un cœur openFPGA du lecteur **Philips CD-i Mono I**, adapté de CD-i MiSTer par **Retr0Spect2**. La version **1.0** prend en charge la cartouche vidéo numérique (DVC), les CD audio, le démarrage automatique des jeux compatibles et les sauvegardes par disque.
+
+## Fichiers de la version 1.0
+
+Le paquet d’installation est daté du **8 décembre 2026**. [Versions GitHub](https://github.com/fredg20/CDiPocket/releases)
+
+| Fichier | Contenu |
+| --- | --- |
+| `Retr0Spect2.CDi_1.0_2026-12-08.zip` | Cœur openFPGA et trois ROM à installer sur la microSD |
+| `CDiPocket-1.0-sources.zip` | Projet Quartus, sources des firmwares MPEG et du convertisseur CDIP, bancs de simulation et licences |
+| `Convertisseur CDIP 1.0.0.exe` | Convertisseur autonome pour Windows |
+| `SHA256SUMS.txt` | Empreintes des deux ZIP et du convertisseur |
 
 ## Installation
 
 1. Utilise une Analogue Pocket équipée d’**Analogue OS 2.3** ou d’une version plus récente.
-2. Extrais `CDiPocket-1.0.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et ses trois ROM dans `Assets/cdi/common/`.
+2. Extrais `Retr0Spect2.CDi_1.0_2026-12-08.zip` à la racine de la microSD. Le cœur s’installe dans `Cores/Retr0Spect2.CDi` et ses trois ROM dans `Assets/cdi/common/`.
 3. Place tes images de disques dans `Assets/cdi/common/`, puis ouvre **openFPGA → Philips CDi → CDi**. Choisis le fichier `.cue` ou `.cdip` dans le sélecteur de disques.
 
 Les trois ROM sont requises au lancement, y compris pour les jeux qui fonctionnent sans la cartouche vidéo. Pour un paquet compilé localement, place-les dans `Assets/cdi/common/`.
@@ -95,20 +106,18 @@ La version 1.0 utilise le bitstream validé dans le cœur principal **CDi 0.5.4-
 - Passage progressif–entrelacé en mode portable et sur le Dock, ainsi que contrôle du pointeur au stick sur le Dock.
 - Reprise d’une sauvegarde par disque de Tetris et écriture du fichier du disque de lancement après un échange.
 
-## Compilation et fichiers de distribution
+## Compilation
 
-- `CDiPocket-1.0.zip` contient le cœur openFPGA et les trois ROM.
-- `CDiPocket-1.0-sources.zip` contient le projet Quartus, les sources des firmwares MPEG, le convertisseur CDIP, les bancs de simulation et les licences.
-- `Convertisseur CDIP 1.0.0.exe` est l’exécutable autonome pour Windows.
-- `SHA256SUMS.txt` contient les empreintes des deux ZIP et du convertisseur.
-
-Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utilise **Quartus Prime Lite 25.1std** et Python **3.10 ou plus récent**. Depuis la racine des sources, lance les commandes suivantes avec `quartus_sh` dans le `PATH`.
+Le projet [Quartus](src/fpga/ap_core.qpf) cible le Cyclone V de la Pocket. Utilise **Quartus Prime Lite 25.1std** et Python **3.10 ou plus récent**. Le nom du ZIP d’installation suit le format `<AuthorName>.<CoreName>_<Version>_<ReleaseDate>.zip`. Les commandes utilisent les valeurs du fichier `core.json`. Exécute-les depuis la racine des sources avec `quartus_sh` dans le `PATH`. [Nomenclature Analogue](https://www.analogue.co/developer/docs/openfpga/packaging-a-core)
 
 ```powershell
 Push-Location src/fpga
 quartus_sh --flow compile ap_core
 Pop-Location
-python experiments/dvc/package.py src dist/CDiPocket-1.0-local.zip --main --rom-dir 'C:\chemin\vers\les-ROM'
+$cdiMetadata = (Get-Content core.json -Raw | ConvertFrom-Json).core.metadata
+$cdiArchive = '{0}.{1}_{2}_{3}.zip' -f $cdiMetadata.author, $cdiMetadata.shortname, $cdiMetadata.version, $cdiMetadata.date_release
+New-Item -ItemType Directory -Path output -Force | Out-Null
+python experiments/dvc/package.py src "output/$cdiArchive" --main --rom-dir 'C:\chemin\vers\les-ROM'
 ```
 
 Le paquetage vérifie le placement et les marges TimeQuest. Le dossier passé à `--rom-dir` contient les trois fichiers `boot0.rom`, `boot1.rom` et `boot2.rom`. Les fichiers `.mem` nécessaires à Quartus sont fournis. L’archive des sources contient aussi les instructions pour régénérer les firmwares MPEG. [Journal de développement du DVC](experiments/dvc/README.md)

@@ -2,15 +2,21 @@
 
 Cœur openFPGA du lecteur Philips CD-i Mono I avec prise en charge de la cartouche vidéo numérique (DVC), des CD audio et des sauvegardes par disque.
 
-- [ZIP d’installation](CDiPocket-1.0.zip)
-- [Archive des sources et instructions de compilation](CDiPocket-1.0-sources.zip)
-- [Convertisseur CDIP 1.0.0 pour Windows](<Convertisseur CDIP 1.0.0.exe>)
-- [Empreintes SHA-256](SHA256SUMS.txt)
+## Fichiers de la version 1.0
+
+Le nom du ZIP d’installation reprend l’auteur, le nom du cœur, la version et la date de sortie.
+
+| Fichier | Usage |
+| --- | --- |
+| [Retr0Spect2.CDi_1.0_2026-12-08.zip](Retr0Spect2.CDi_1.0_2026-12-08.zip) | Installer le cœur et les trois ROM sur la microSD |
+| [CDiPocket-1.0-sources.zip](CDiPocket-1.0-sources.zip) | Consulter les sources et le guide de compilation |
+| [Convertisseur CDIP 1.0.0.exe](<Convertisseur CDIP 1.0.0.exe>) | Convertir les disques sous Windows |
+| [SHA256SUMS.txt](SHA256SUMS.txt) | Vérifier les fichiers téléchargés |
 
 ## Installation
 
 1. Utilise une Analogue Pocket équipée d’**Analogue OS 2.3** ou d’une version plus récente.
-2. Extrais `CDiPocket-1.0.zip` à la racine de la microSD. L’archive installe **CDi** dans `Cores/Retr0Spect2.CDi` et les trois ROM requises dans `Assets/cdi/common/`.
+2. Extrais `Retr0Spect2.CDi_1.0_2026-12-08.zip` à la racine de la microSD. L’archive installe **CDi** dans `Cores/Retr0Spect2.CDi` et les trois ROM requises dans `Assets/cdi/common/`.
 3. Place tes disques dans `Assets/cdi/common/`, puis lance **openFPGA → Philips CDi → CDi**. Choisis le fichier `.cue` ou `.cdip` dans le sélecteur.
 
 ## Disques et options
