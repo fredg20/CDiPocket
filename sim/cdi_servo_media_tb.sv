@@ -6,6 +6,7 @@ module cdi_servo_media_tb;
     always #5 clk = !clk;
 
     bit reset = 1, audio_cd_in_tray = 0;
+    wire enable = 1'b1;
     bit cd_img_mounted = 0, cd_img_mount = 0;
     wire quirk_force_mode_fault, tray_is_closed;
     parallel_spi spi();

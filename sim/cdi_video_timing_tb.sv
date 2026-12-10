@@ -12,7 +12,7 @@ module cdi_video_timing_tb;
     video_timing timing (
         .clk, .reset(1'b0), .parity, .sm, .cf(1'b1), .st(1'b0), .cm(1'b0), .fd,
         .video_y, .video_x, .vsync, .vblank_no_st, .new_line, .active_sm, .active_fd,
-        .next_scaler_mode
+        .next_scaler_mode, .mode_stable()
     );
 
     integer cycles = 0;

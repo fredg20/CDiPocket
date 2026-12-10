@@ -1,5 +1,6 @@
 module pointing_device (
     input clk,
+    input enable,
     input wire [15:0] mister_joystick,
     input wire [15:0] mister_joystick_analog,
     input wire [24:0] mister_mouse,
@@ -71,7 +72,7 @@ module pointing_device (
         for (integer i = 0; i < 256; i = i + 1)
             analog_delta[i] = 6'(deadzone_calc(8'(i)) / 6);
     end
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         x_analog <= 8'(analog_delta[mister_joystick_analog[7:0]]);
         y_analog <= 8'(analog_delta[mister_joystick_analog[15:8]]);
     end
@@ -165,10 +166,10 @@ module pointing_device (
     end
 
     always_ff @(posedge clk) begin
-        if (serial_out.write) $display("INPUT SERIAL %x", serial_out.data);
+        if (enable && serial_out.write) $display("INPUT SERIAL %x", serial_out.data);
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         serial_out.write <= 0;
         mouse_event_q <= mouse_event;
 

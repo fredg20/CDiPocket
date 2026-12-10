@@ -32,8 +32,11 @@ module cdi_pocket_disc_tb;
     reg [2:0] target_error = 0;
     wire [2:0] disc_error;
     reg run = 0, reinsert_playable_disc = 0, sector_tick = 0, seek = 0, stop = 0;
+    reg pause_request = 0;
+    reg media_selection_pending = 0;
     reg [31:0] seek_lba = 0;
     wire mount, mounted, audio_disc, cd_data_valid, delivered;
+    wire pause_quiet;
     wire initial_media_ready, startup_disc_playable, playable_disc_loaded;
     wire disc_prefers_ntsc, disc_region_valid;
     wire [15:0] cd_data;
@@ -319,16 +322,10 @@ module cdi_pocket_disc_tb;
         end
     end
 
-    task automatic check_frame(input integer file_sector, input integer version,
-                               input [79:0] expected_q);
-        integer start_frames;
+    task automatic verify_frame(input integer file_sector, input integer version,
+                                input [79:0] expected_q);
         reg [15:0] expected, crc;
         reg [31:0] dword;
-        start_frames = frames;
-        if (dut.cue_disc)
-            wait (dut.track_ready);
-        tick();
-        wait(frames == start_frames + 1);
         for (integer i = 0; i < 1176; i = i + 1) begin
             dword = file_word(file_sector * SECTOR_BYTES + (i / 2) * 4, version);
             expected = file_sector < 0 ? 16'd0 : (i % 2 == 0 ? dword[31:16] : dword[15:0]);
@@ -348,6 +345,57 @@ module cdi_pocket_disc_tb;
         for (integer i = 1188; i < 1284; i = i + 1)
             if (received[i] !== 0)
                 $fatal(1, "Nonzero R-W word");
+    endtask
+
+    task automatic check_frame(input integer file_sector, input integer version,
+                               input [79:0] expected_q);
+        integer start_frames;
+        start_frames = frames;
+        if (dut.cue_disc)
+            wait (dut.track_ready);
+        tick();
+        wait (frames == start_frames + 1);
+        verify_frame(file_sector, version, expected_q);
+    endtask
+
+    task automatic check_pause;
+        integer saved_requests, saved_frames;
+        // This seek needs a fresh cache group. Stop prefetch once that read is underway.
+        jump(152);
+        wait (host_busy);
+        @(negedge clk);
+        pause_request = 1;
+        saved_requests = requests;
+        saved_frames = frames;
+        tick();
+        if (pause_quiet || !host_busy)
+            $fatal(1, "Cache acknowledged pause before the host completed the read");
+        wait (pause_quiet);
+        repeat (3) tick();
+        if (host_busy || requests != saved_requests || frames != saved_frames || words != 0)
+            $fatal(1, "Pause did not retain the completed fill or allowed additional disc work");
+
+        // Resume and pause again during transmission of that exact sector.
+        pause_request = 0;
+        tick();
+        wait (words == 64);
+        @(negedge clk);
+        pause_request = 1;
+        tick();
+        if (pause_quiet || frames != saved_frames)
+            $fatal(1, "Pause acknowledged before the sector was delivered");
+        wait (pause_quiet);
+        if (frames != saved_frames + 1 || words != 0)
+            $fatal(1, "The in-flight sector was not delivered exactly once");
+        verify_frame(2, 1, 80'h41010100000200000202);
+        saved_requests = requests;
+        repeat (3) tick();
+        if (!pause_quiet || requests != saved_requests || frames != saved_frames + 1 || words != 0)
+            $fatal(1, "Disc work restarted while still paused");
+
+        pause_request = 0;
+        check_frame(3, 1, 80'h41010100000300000203);
+        $display("PASS: in-flight host read and sector delivery drain before disc pause");
     endtask
 
     task automatic cache_idle;
@@ -833,9 +881,35 @@ module cdi_pocket_disc_tb;
         check_auto_mount(0);
         if (open_requests != 6 || disc_error != 0)
             $fatal(1, "A CUE loaded through the swap slot did not open its BIN");
-        jump(152);
-        cache_idle();
-        check_frame(2, 1, 80'h41010100000200000202);
+        check_pause();
+
+        // APF has changed the slot but the coordinator has not published 008A to the reader.
+        // A cached sector must not restart as the video pause is released.
+        begin
+            integer frames_before, requests_before;
+            cache_idle();
+            jump(150);
+            wait (host_busy);
+            frames_before = frames;
+            requests_before = requests;
+            @(negedge host_clk);
+            media_selection_pending = 1;
+            repeat (5) @(negedge clk);
+            repeat (3) tick();
+            cache_idle();
+            if (frames != frames_before || words != 0 || requests != requests_before || dut.response_ok)
+                $fatal(1, "Reader accessed the old disc while a replacement was deferred");
+            filename = "/Assets/cdi/common/Replayed.cdip";
+            cue_text = "";
+            media_version = 2;
+            reload(PACKED_SIZE);
+            media_selection_pending = 0;
+            check_auto_mount(0);
+            jump(152);
+            cache_idle();
+            check_frame(2, 2, sector_payload(2, 2));
+            $display("PASS: deferred disc change blocks old sectors and resumes on the replacement");
+        end
 
         $display("PASS: CUE and CDIP, TOC and Q CRC, cache, reinsertion and both disc swap slots");
         $finish;

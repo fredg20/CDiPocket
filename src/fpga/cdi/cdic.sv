@@ -10,6 +10,7 @@
 module cdic (
     input clk,
     input reset,
+    input av_step,
 
     // CPU interface
     input [23:1] address,
@@ -28,6 +29,9 @@ module cdic (
     input dtc,
     input done_in,
     output done_out,
+    output dma_quiet,
+    output command_quiet,
+    output sector_quiet,
 
     // IO for CD data
     output bit [31:0] cd_seek_lba,
@@ -157,6 +161,7 @@ module cdic (
 
     cdic_dual_port_memory mem (
         .clk(clk),
+        .enable(av_step || reset),
 
         // CPU side interface
         .data_a(mem_cpu_data),
@@ -204,6 +209,7 @@ module cdic (
 
     audioplayer adpcm (
         .clk(clk),
+        .enable(av_step || reset),
         .sample_tick37,
         .sample_tick44,
         .reset(reset),
@@ -340,6 +346,16 @@ module cdic (
                     (audio_buffer_register[15] & audio_control_register[13]);
 
     assign req = dma_control_register[15];
+    // The CPU stops issuing commands before this is used as a drain acknowledgement.
+    // A request awaiting a grant and a completed DMA still holding its grant are both busy.
+    assign dma_quiet = !req && !ack && !rdy;
+    assign command_quiet = !access && !bus_ack && !execute_command &&
+                           !cd_seek_lba_valid && !cd_stop_sector_delivery;
+    // Delivery is followed by timecode writes and publication at the next sector tick.
+    assign sector_quiet = !cd_sector_delivered && !cd_data_valid &&
+                          !cd_data_valid_q && !cd_data_valid_q2 &&
+                          !write_timecode1 && !write_timecode2 &&
+                          (!cd_reading_active || sector_word_index == 0);
 
     localparam kSectorHeader_Mode = 15 / 2;  // Low Byte
 
@@ -349,7 +365,7 @@ module cdic (
     localparam kSectorHeader_Submode = 18 / 2;  // High Byte
     localparam kSectorHeader_Coding = 19 / 2;  // Low Byte
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (av_step || reset) begin
         bus_ack <= 0;
         rdy <= 0;
         cd_data_valid_q2 <= cd_data_valid_q;
@@ -966,6 +982,7 @@ endmodule
 // to ensure that this is indeed a True Dual-Port RAM with Single Clock
 module cdic_dual_port_memory (
     input clk,
+    input enable,
     input [15:0] data_a,
     input [15:0] data_b,
     input [12:0] addr_a,
@@ -979,7 +996,7 @@ module cdic_dual_port_memory (
     bit [15:0] ram[8192]  /*verilator public_flat_rw*/;
 
     // Port A
-    always @(posedge clk) begin
+    always @(posedge clk) if (enable) begin
         if (we_a) begin
             ram[addr_a] = data_a;
         end
@@ -987,7 +1004,7 @@ module cdic_dual_port_memory (
     end
 
     // Port B
-    always @(posedge clk) begin
+    always @(posedge clk) if (enable) begin
         if (we_b) begin
             ram[addr_b] = data_b;
         end

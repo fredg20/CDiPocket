@@ -7,6 +7,14 @@ module cditop (
     input clk_audio,
     input clk_mpeg,
     input external_reset,
+    output machine_reset,
+    input cpu_pause_request,
+    output cpu_pause_quiet,
+    output cdic_pause_quiet,
+    output cdic_sector_quiet,
+    input av_pause_request,
+    output av_pause_quiet,
+    output av_step,
 
     input tvmode_pal,
 
@@ -233,6 +241,8 @@ module cditop (
     mcd212 mcd212_inst (
         .clk(clk30),
         .reset,
+        .pause_request(av_pause_request && config_disable_vmpeg),
+        .pause_quiet(av_pause_quiet), .video_step(av_step),
         .cpu_address(addr[23:1]),
         .cpu_din(cdic_dma_ack ? cdic_dout : cpu_data_out),
         .cpu_dout(mcd212_dout),
@@ -294,6 +304,9 @@ module cditop (
     wire iack5;
 
     wire cdic_dma_done_in;
+    wire cdic_dma_quiet, cdic_command_quiet;
+    assign cdic_pause_quiet = cdic_dma_quiet && cdic_command_quiet &&
+                              !vmpeg_dma_req && !vmpeg_dma_ack;
 
     wire signed [15:0] cdic_audio_left;
     wire signed [15:0] cdic_audio_right;
@@ -321,6 +334,7 @@ module cditop (
     cdic cdic_inst (
         .clk(clk30),
         .reset,
+        .av_step,
         .address(addr),
         .din(cdic_dma_ack ? mcd212_dout : cpu_data_out),
         .dout(cdic_dout),
@@ -337,6 +351,9 @@ module cditop (
         .dtc(dma_dtc),
         .done_in(dma_done_out),
         .done_out(cdic_dma_done_in),
+        .dma_quiet(cdic_dma_quiet),
+        .command_quiet(cdic_command_quiet),
+        .sector_quiet(cdic_sector_quiet),
         .cd_seek_lba,
         .cd_seek_lba_valid,
         .cd_data_valid,
@@ -452,6 +469,8 @@ module cditop (
     scc68070 scc68070_0 (
         .clk(clk30),
         .reset(reset68k),  // External sync reset on emulated system
+        .pause_request(cpu_pause_request), .pause_quiet(cpu_pause_quiet),
+        .peripheral_step(av_step),
         .audio_prefetch_reset(cd_img_mount || config_disable_vmpeg),
         .audio_prefetch_room, .audio_dma_request, .audio_dma_done,
         .write_strobe(write_strobe),
@@ -575,12 +594,14 @@ module cditop (
     bit  slave_irq;
 
     assign reset = external_reset || resetsys;
+    assign machine_reset = reset;
 
 `ifndef DISABLE_SLAVE_UC
     /* verilator tracing_off */
     uc68hc05 uc68hc05_0 (
         .clk30,
         .reset(reset),
+        .enable(av_step),
         .porta_in,
         .porta_out(porta_out),
         .portb_in,
@@ -611,6 +632,7 @@ module cditop (
     /* verilator tracing_off */
     dual_ad7528_attenuation att (
         .clk(clk30),
+        .enable(av_step),
         .datadac(datadac),
         .csdac2n(csdac2n),
         .csdac1n(csdac1n),
@@ -624,7 +646,7 @@ module cditop (
         .audio_right_out(att_audio_right)
     );
 
-    always_ff @(posedge clk30) begin
+    always_ff @(posedge clk30) if (av_step) begin
         case (config_audio_mixing)
             0: begin  // Original
                 audio_left  <= att_audio_left;
@@ -656,6 +678,7 @@ module cditop (
 
     u3090mg u3090mg (
         .clk(clk30),
+        .enable(av_step),
         .sda_in(disdat_from_uc),
         .sda_out(disdat_to_ic),
         .scl(disclk)
@@ -664,6 +687,7 @@ module cditop (
     servo_hle servo (
         .clk(clk30),
         .reset(reset),
+        .enable(av_step),
         .spi(slave_servo_spi),
         .quirk_force_mode_fault(quirk_force_mode_fault),
         .audio_cd_in_tray,
@@ -678,7 +702,7 @@ module cditop (
         slave_irq = (attex_cs_slave && !attex_cs_slave_q);
     end
 
-    always_ff @(posedge clk30) begin
+    always_ff @(posedge clk30) if (av_step || reset) begin
         if (reset) begin
             attex_cs_slave_q <= 0;
             dtackslaven_q <= 0;
@@ -705,7 +729,7 @@ module cditop (
     assign vmpeg_intack = iack4 && irq_in4owner == VMPEG;
     assign in4in = ((irq_in4owner == CDIC) && cdic_intreq) ||  ((irq_in4owner == VMPEG) && vmpeg_intreq);
 
-    always_ff @(posedge clk30) begin
+    always_ff @(posedge clk30) if (av_step) begin
         case (irq_in4owner)
             CDIC: begin
                 if (!cdic_intreq) irq_in4owner <= IDLE;

@@ -2,6 +2,7 @@
 module servo_hle (
     input clk,
     input reset,
+    input enable,
     parallel_spi.slave spi,
     output bit quirk_force_mode_fault,
     input audio_cd_in_tray,
@@ -95,10 +96,10 @@ module servo_hle (
         if (com_state == PROVIDE_B0_13 && spi.write) begin spi.miso = b0_result[15:8]; perform_mode_fault = 80; end
         if (com_state == PROVIDE_B0_14 && spi.write) begin spi.miso = b0_result[7:0]; perform_mode_fault = 80; end
         // verilog_format: on
-        if (spi.write) $display("SERVO %x %x", spi.mosi, spi.miso);
+        if (enable && spi.write) $display("SERVO %x %x", spi.mosi, spi.miso);
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable || reset) begin
 
         if (reset) begin
             mode_fault_cnt <= 0;

@@ -745,6 +745,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_cue.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_pocket_video.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_pocket_audio.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_pocket_system.sv
+set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_pocket_pause_control.sv
+set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_savestate_pause.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_pocket_nvram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_sdram_test.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/cdi_sdram_test_screen.sv

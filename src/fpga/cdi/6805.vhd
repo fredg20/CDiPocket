@@ -134,6 +134,7 @@ USE ieee.numeric_std.all;
 ENTITY UR6805 IS
    PORT(
      clk        : in  std_logic;
+     enable     : in  std_logic := '1';
      clken      : in  std_logic;
      rst        : in  std_logic;
      extirq     : in  std_logic;
@@ -288,6 +289,7 @@ begin
       mainFSM <= "0000";
     else
       if rising_edge(clk) then
+      if enable = '1' then
         extirq_d <= extirq;
         timerirq_d <= timerirq;
         sciirq_d <= sciirq;
@@ -1605,6 +1607,7 @@ begin
           when others =>
             mainFSM <= "0000";
         end case; -- mainFSM
+      end if;
       end if;
       end if;
     end if;

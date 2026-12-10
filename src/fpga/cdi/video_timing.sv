@@ -21,7 +21,8 @@ module video_timing (
     output bit new_line,
     output bit active_sm = 0,
     output bit active_fd = 0,
-    output wire [1:0] next_scaler_mode
+    output wire [1:0] next_scaler_mode,
+    output wire mode_stable
 );
 
     localparam bit [12:0] ClksPerCycle = 16;
@@ -29,6 +30,8 @@ module video_timing (
     // begins so the Pocket can receive its scaler slot before that frame ends.
     bit next_sm = 0, next_fd = 0;
     assign next_scaler_mode = active_sm && parity ? {active_sm, active_fd} : {next_sm, next_fd};
+    assign mode_stable = {active_sm, active_fd} == {next_sm, next_fd} &&
+                         {next_sm, next_fd} == {sm, fd};
 
     // horizontal timing according to Table 5-4
     bit [12:0] h_total;  // A in datasheet

@@ -2,6 +2,7 @@
 
 module audiofifo (
     input clk,
+    input enable,
     input reset,
     audiostream.sink in,
     audiostream.source out,
@@ -38,7 +39,7 @@ module audiofifo (
         indizes_equal_during_write_d = write_index == read_index_d && in.write;
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (in.strobe && !out.strobe) count <= count + 1;
         if (!in.strobe && out.strobe && count != 0) count <= count - 1;
 

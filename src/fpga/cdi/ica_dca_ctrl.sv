@@ -12,6 +12,7 @@
 
 module ica_dca_ctrl (
     input clk,
+    input enable,
     input reset,
     output bit [21:0] address,
     output bit as,
@@ -93,7 +94,7 @@ module ica_dca_ctrl (
     // fix this. Also we need one additional burst
     bit dca_misaligned;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         irq <= 0;
         disp_params.strobe <= 0;
         execute_instruction <= 0;

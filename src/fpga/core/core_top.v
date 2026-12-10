@@ -301,6 +301,17 @@ wire        disc_status_selected = bridge_addr == 32'h14000010;
 wire        autoplay_selected = bridge_addr == 32'h1400000C;
 reg  [1:0]  region_mode = 0;
 reg         autoplay_enabled = 1'b1;
+wire        pause_busy, paused;
+`ifdef CDI_POCKET_PAUSE_DIAGNOSTIC
+wire        pause_selected = bridge_addr == 32'h14000014;
+reg         pause_request = 0;
+always @(posedge clk_74a) begin
+    if (!reset_n) pause_request <= 0;
+    else if (bridge_wr && pause_selected) pause_request <= bridge_wr_data[0];
+end
+`else
+wire        pause_request = 1'b0;
+`endif
 
 always @(posedge clk_74a) begin
     if (bridge_wr && region_selected)
@@ -325,6 +336,10 @@ always @(*) begin
         bridge_rd_data = {31'd0, autoplay_enabled};
     else if (disc_status_selected)
         bridge_rd_data = {29'd0, disc_error};
+`ifdef CDI_POCKET_PAUSE_DIAGNOSTIC
+    else if (pause_selected)
+        bridge_rd_data = {29'd0, paused, pause_busy, pause_request};
+`endif
     else
         bridge_rd_data = 0;
 end
@@ -365,22 +380,22 @@ end
     wire     [31:0] rtc_time_bcd;
     wire            rtc_valid;
 
-    wire            savestate_supported;
-    wire    [31:0]  savestate_addr;
-    wire    [31:0]  savestate_size;
-    wire    [31:0]  savestate_maxloadsize;
+    wire            savestate_supported = 1'b0;
+    wire    [31:0]  savestate_addr = 32'd0;
+    wire    [31:0]  savestate_size = 32'd0;
+    wire    [31:0]  savestate_maxloadsize = 32'd0;
 
     wire            savestate_start;
-    wire            savestate_start_ack;
-    wire            savestate_start_busy;
-    wire            savestate_start_ok;
-    wire            savestate_start_err;
+    wire            savestate_start_ack = savestate_start;
+    wire            savestate_start_busy = 1'b0;
+    wire            savestate_start_ok = 1'b0;
+    wire            savestate_start_err = savestate_start;
 
     wire            savestate_load;
-    wire            savestate_load_ack;
-    wire            savestate_load_busy;
-    wire            savestate_load_ok;
-    wire            savestate_load_err;
+    wire            savestate_load_ack = savestate_load;
+    wire            savestate_load_busy = 1'b0;
+    wire            savestate_load_ok = 1'b0;
+    wire            savestate_load_err = savestate_load;
     
     wire            osnotify_inmenu;
 
@@ -493,6 +508,7 @@ cdi_pocket_system cdi (
 `endif
     .host_clk(clk_74a), .host_reset_n(reset_n),
     .region_mode(region_mode), .autoplay_enabled(autoplay_enabled),
+    .pause_request(pause_request), .pause_busy(pause_busy), .paused(paused),
     .boot_done(status_boot_done), .setup_done(status_setup_done), .running(status_running),
     .rtc_valid(rtc_valid), .rtc_date_bcd(rtc_date_bcd), .rtc_time_bcd(rtc_time_bcd),
     .slot_request_write(dataslot_requestwrite), .slot_id(dataslot_requestwrite_id),

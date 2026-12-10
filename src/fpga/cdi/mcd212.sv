@@ -35,6 +35,9 @@ endfunction
 module mcd212 (
     input             clk,
     input             reset,
+    input             pause_request,
+    output bit        pause_quiet,
+    output            video_step,
     input      [23:1] cpu_address,
     input      [15:0] cpu_din,
     output bit [15:0] cpu_dout,
@@ -84,7 +87,7 @@ module mcd212 (
     // of MCD212 datasheet.
     bit [3:0] early_rom_cnt = 0;
     wire cs_early_rom = early_rom_cnt < 4;
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         // first 4 memory accesses must be mapped to ROM
         if (reset) begin
             early_rom_cnt <= 0;
@@ -180,11 +183,13 @@ module mcd212 (
 
     always_comb begin
         sdram_owner_next = CPU;
-        if (cpu_starve && cs_ram) sdram_owner_next = CPU_STARVE;
-        if (file1_as) sdram_owner_next = FILE1;
-        if (file0_as) sdram_owner_next = FILE0;
-        if (ica1_as) sdram_owner_next = ICA_DCA1;
-        if (ica0_as) sdram_owner_next = ICA_DCA0;
+        if (video_step) begin
+            if (cpu_starve && cs_ram) sdram_owner_next = CPU_STARVE;
+            if (file1_as) sdram_owner_next = FILE1;
+            if (file0_as) sdram_owner_next = FILE0;
+            if (ica1_as) sdram_owner_next = ICA_DCA1;
+            if (ica0_as) sdram_owner_next = ICA_DCA0;
+        end
         if (sdram_refresh_request) sdram_owner_next = REFRESH;
 
         if (sdram_busy) sdram_owner = sdram_owner_q;
@@ -298,7 +303,7 @@ module mcd212 (
                     end
                 end
                 CPU: begin
-                    if (cpu_sdram_access) begin
+                    if (cpu_sdram_access && video_step) begin
                         if (cs_rom_fused) begin
                             sdram_word = 1;
                             // map 0x400000 to 0x0400000
@@ -451,7 +456,25 @@ module mcd212 (
     bit vblank_latched;
     bit vblank_q;
 
+    // Park the renderer in vertical blanking after the previous SDRAM owner
+    // has consumed its final acknowledgement. Leave raster timing and refresh live.
+    wire mode_stable;
+    bit [22:0] parked_raster;
+    wire [22:0] raster = {fake_parity, video_y, video_x};
+    wire park = pause_request && !pause_quiet && mode_stable && vblank && vblank_ext &&
+                !sdram_busy && !sdram_busy_q && !sdram_burstdata_valid && !cpu_sdram_access;
+    wire resume = pause_quiet && !pause_request && raster == parked_raster;
+    assign video_step = reset || (!park && (!pause_quiet || resume));
+
     always_ff @(posedge clk) begin
+        if (reset || resume) pause_quiet <= 0;
+        else if (park) begin
+            pause_quiet <= 1;
+            parked_raster <= raster;
+        end
+    end
+
+    always_ff @(posedge clk) if (video_step) begin
         new_frame <= 0;
         vblank_q  <= vblank;
 
@@ -501,7 +524,7 @@ module mcd212 (
         .vblank_no_st(vblank_no_st),
         .active_sm(video_interlaced),
         .active_fd(video_60hz),
-        .next_scaler_mode
+        .next_scaler_mode, .mode_stable
     );
 
     assign hblank_ext = config_crop_st ? hblank : hblank_no_st;
@@ -550,7 +573,7 @@ module mcd212 (
     display_parameters_s ica0_disp_param_out;
     display_parameters_s ica1_disp_param_out;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (reset) begin
 `ifdef VERILATOR
             command_register_dcr1 <= 0;
@@ -645,6 +668,7 @@ module mcd212 (
 
     clut_dual_port_memory clutmem (
         .clk(clk),
+        .enable(video_step),
         .data_a(clut_wr_data0),
         .addr_a(clut_addr0),
         .we_a(clut_we0),
@@ -684,6 +708,7 @@ module mcd212 (
         .unit_index(0)
     ) ica0 (
         .clk,
+        .enable(video_step),
         .reset(new_frame || reset || !command_register_dcr1.ic1),
         .address(ica0_adr),
         .as(ica0_as),
@@ -708,6 +733,7 @@ module mcd212 (
         .unit_index(1)
     ) ica1 (
         .clk,
+        .enable(video_step),
         .reset(new_frame || reset || !command_register_dcr2.ic2),
         .address(ica1_adr),
         .as(ica1_as),
@@ -744,6 +770,7 @@ module mcd212 (
         .unit_index(0)
     ) file0 (
         .clk,
+        .enable(video_step),
         .reset(new_frame || reset || !command_register_dcr1.ic1),
         .st(control_register_crsr1w.st),
         .hsync(hsync),
@@ -765,6 +792,7 @@ module mcd212 (
         .unit_index(1)
     ) file1 (
         .clk,
+        .enable(video_step),
         .reset(new_frame || reset || !command_register_dcr2.ic2),
         .st(control_register_crsr1w.st),
         .hsync(hsync),
@@ -803,6 +831,7 @@ module mcd212 (
 
     clut_rle rle0 (
         .clk,
+        .enable(video_step),
         .reset(vblank || reset || ica0_reload_vsr),
         .st(control_register_crsr1w.st),
         .src(rle0_in),
@@ -813,6 +842,7 @@ module mcd212 (
 
     clut_rle rle1 (
         .clk,
+        .enable(video_step),
         .reset(vblank || reset || ica1_reload_vsr),
         .st(control_register_crsr1w.st),
         .src(rle1_in),
@@ -833,6 +863,7 @@ module mcd212 (
 
     delta_yuv_decoder dyuv0 (
         .clk,
+        .enable(video_step),
         .reset(reset || ica0_reload_vsr || vblank || hsync),
         .st(control_register_crsr1w.st),
         .absolute_start_yuv(dyuv0_abs_start),
@@ -844,6 +875,7 @@ module mcd212 (
 
     delta_yuv_decoder dyuv1 (
         .clk,
+        .enable(video_step),
         .reset(reset || ica1_reload_vsr || vblank || hsync),
         .st(control_register_crsr1w.st),
         .absolute_start_yuv(dyuv1_abs_start),
@@ -901,7 +933,7 @@ module mcd212 (
     bit pixel_hold_cnt_latch_a;
     bit pixel_hold_cnt_latch_b;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         rgb555 <= {synchronized_pixel0, synchronized_pixel1};
 
         plane_a_visible_q <= plane_a_visible;
@@ -1047,7 +1079,7 @@ module mcd212 (
     bit cursor_pixel_q;
 
     // mouse cursor
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (hblank_vt) subpixelcnt <= 0;
         else subpixelcnt <= subpixelcnt + 1;
 
@@ -1134,7 +1166,7 @@ module mcd212 (
     bit plane_a_dyuv_active;
     bit plane_b_dyuv_active;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (reset) begin
             plane_a_dyuv_active <= 0;
             plane_b_dyuv_active <= 0;
@@ -1368,7 +1400,7 @@ module mcd212 (
         vsd = backdrop_pixel && image_coding_method_register.ev;
 
         // Ensure that blank areas are colored "black", just in case
-        if (hblank || vblank || !command_register_dcr1.de) begin
+        if (hblank || vblank || pause_quiet || !command_register_dcr1.de) begin
             vidout.r = 16;
             vidout.g = 16;
             vidout.b = 16;
@@ -1376,7 +1408,7 @@ module mcd212 (
     end
 
     // Implementation of Table 5-13 Register Map
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (reset) begin
             clut_bank0 <= 0;
             cursor_position_reg <= 0;
@@ -1543,7 +1575,7 @@ module mcd212 (
     assign clut_we1 = (ch1_register_adr <= 7'h3f) && ch1_register_write;
 
     always_ff @(posedge clk) begin
-        if (!reset) begin
+        if (!reset && video_step) begin
             if (ch0_register_write && ch0_register_adr[6:3] == 4'b1010) begin
                 `dp_raster(
                     ("Line %3d Region CH0 %d   CMD:%b   RF:%b   Weight:%d   X:%d", video_y,
@@ -1568,7 +1600,7 @@ module mcd212 (
         end
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (reset) begin
             clut_bank1 <= 0;
             trans_color_plane_b <= 0;
@@ -1661,7 +1693,7 @@ module mcd212 (
     bit [2:0] rf0_index;  // 0 to 7 as it is used for Explicit Control
     bit [1:0] rf1_index;  // 0 to 3 as only required for Implicit Control
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (video_step) begin
         if (new_line) begin
             region_flags <= 0;
             rf0_index <= 0;
@@ -1749,6 +1781,7 @@ endmodule
 // to ensure that this is indeed a True Dual-Port RAM with Single Clock
 module clut_dual_port_memory (
     input clk,
+    input enable,
     input rgb888_s data_a,
     input rgb888_s data_b,
     input [7:0] addr_a,
@@ -1762,7 +1795,7 @@ module clut_dual_port_memory (
     rgb888_s ram[256]  /*verilator public_flat_rw*/;
 
     // Port A 
-    always @(posedge clk) begin
+    always @(posedge clk) if (enable) begin
         if (we_a) begin
             ram[addr_a] = data_a;
         end
@@ -1770,7 +1803,7 @@ module clut_dual_port_memory (
     end
 
     // Port B 
-    always @(posedge clk) begin
+    always @(posedge clk) if (enable) begin
         if (we_b) begin
             ram[addr_b] = data_b;
         end

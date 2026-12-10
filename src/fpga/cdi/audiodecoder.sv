@@ -9,6 +9,7 @@
 
 module audiodecoder (
     input clk,
+    input enable,
     input reset,
     input reset_filter_on_start,
     input abort_playback,
@@ -162,7 +163,7 @@ module audiodecoder (
     bit signed [31:0] mac;
     bit abort_playback_latch;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         disable_audiomap <= 0;
         mem_ack_q <= mem_ack;
 

@@ -2,6 +2,7 @@
 
 module clut_rle (
     input clk,
+    input enable,
     input reset,
     input st,
     pixelstream.sink src,
@@ -26,7 +27,7 @@ module clut_rle (
     bit [8:0] pixelcounter;
     wire reset_pixelcounter = pixelcounter == 0;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (reset || reset_pixelcounter) pixelcounter <= st ? 360 : 384;
         else if (dst.write && dst.strobe) pixelcounter <= pixelcounter - 1;
     end
@@ -67,7 +68,7 @@ module clut_rle (
         end
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (reset || passthrough) begin
             state <= SINGLE;
             rle_counter <= 0;

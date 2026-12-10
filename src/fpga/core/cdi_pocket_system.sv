@@ -7,6 +7,9 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     input  wire        host_reset_n,
     input  wire [1:0]  region_mode,
     input  wire        autoplay_enabled,
+    input  wire        pause_request,
+    output wire        pause_busy,
+    output wire        paused,
     output wire        boot_done,
     output wire        setup_done,
     output wire        running,
@@ -129,6 +132,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire autoplay_boot_cdi;
     reg  region_ntsc_boot = 0;
     wire region_setting_changed = region_mode != region_mode_boot;
+    wire asset_write = slot_request_write && (!pause_busy || !host_reset_n);
     reg reset_request_host = 0, reset_request_seen = 0;
     reg restart_autoplay_host = 0;
     wire reset_request_sync_cdi, restart_autoplay_cdi;
@@ -150,12 +154,12 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
 
     always @(posedge host_clk) begin
         // APF can write the same menu value repeatedly. Restart when it changes.
-        if (!host_reset_n || region_setting_changed)
+        if ((!host_reset_n || region_setting_changed) && !pause_busy)
             region_mode_boot <= region_mode;
         // Apply the saved preference before Reset Exit.
         if (!host_reset_n)
             autoplay_boot <= autoplay_enabled;
-        if (host_reset_n && region_setting_changed) begin
+        if (host_reset_n && region_setting_changed && !pause_busy) begin
             reset_request_host <= !reset_request_host;
             restart_autoplay_host <= autoplay_enabled;
         end
@@ -167,7 +171,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     reg [12:0]  slave_worm_adr;
     wire [7:0]  slave_worm_data;
     cdi_slave_rom slave_rom (
-        .clk(host_clk), .request_write(slot_request_write), .request_id(slot_id),
+        .clk(host_clk), .request_write(asset_write), .request_id(slot_id),
         .request_size(slot_size), .request_ok(slave_ok), .all_complete(slots_complete),
         .bridge_addr(bridge_addr), .bridge_wr(bridge_wr), .bridge_wr_data(bridge_wr_data),
         .bridge_rd(bridge_rd), .bridge_hit(slave_rom_selected), .bridge_rd_data(slave_rom_rd_data),
@@ -202,7 +206,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire nvram_restore_write;
     reg [7:0] refresh_timer = 0;
     wire dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr;
-    wire dvc_slot_write = !PROBE_ONLY && slot_request_write && slot_id == 16'd5;
+    wire dvc_slot_write = !PROBE_ONLY && asset_write && slot_id == 16'd5;
     wire dvc_transfer = dvc_slot_write && slot_size != 0;
     reg dvc_requested_host = 0;
     wire dvc_requested_cdi;
@@ -287,11 +291,12 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
                      (dvc_slot_write && slot_size == 0);
 
     // The host sends the wall clock once, before Reset Exit. Keep it stable
-    // across the emulated machine's resets.
+    // across the emulated machine's resets. APF holds rtc_valid and the date
+    // long enough for a pending update to take effect after pause release.
     reg [55:0] rtc_host = 56'h06940101000000;
     wire [55:0] rtc_cdi;
     always @(posedge host_clk) begin
-        if (rtc_valid)
+        if (rtc_valid && !pause_busy)
             rtc_host <= {4'b0, rtc_time_bcd[27:24], rtc_date_bcd[23:0], rtc_time_bcd[23:0]};
     end
     synch_3 #(56) rtc_sync(.i(rtc_host), .o(rtc_cdi), .clk(clk30));
@@ -303,7 +308,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .ROM_BYTES(DVC_ROM_TEST ? 131072 : 524288),
         .PLAY_ROM(!PROBE_ONLY)
     ) bios (
-        .host_clk(host_clk), .host_request(slot_request_write), .host_slot(slot_id),
+        .host_clk(host_clk), .host_request(asset_write), .host_slot(slot_id),
         .host_size(slot_size), .host_ok(bios_ok), .host_complete(slots_complete),
         .bridge_addr(bridge_addr), .bridge_wr(bridge_wr), .bridge_data(bridge_wr_data),
         .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy || dvc_mem_selected), .refresh_due(refresh_due),
@@ -329,14 +334,17 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         assign {dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr, dvc_addr, dvc_din} = '0;
     end endgenerate
 
+    wire pause_sdram_owner, pause_sdram_refresh;
+
     cdi_pocket_sdram sdram (
         .clk(clk30), .reset(!pll_locked_cdi), .addr(SDRAM_TEST ? test_addr : (run ? cdi_addr : (dvc_mem_selected ? dvc_addr : boot_addr))),
         .din(SDRAM_TEST ? test_din : (run ? cdi_din : (dvc_mem_selected ? dvc_din : boot_din))),
-        .rd(run ? cdi_rd : (SDRAM_TEST ? test_rd : boot_rd || dvc_rd) || refresh_due),
-        .wr(SDRAM_TEST ? test_wr : (run ? cdi_wr : boot_wr || dvc_wr)),
+        .rd(run ? (pause_sdram_owner ? pause_sdram_refresh : cdi_rd) :
+                   (SDRAM_TEST ? test_rd : boot_rd || dvc_rd) || refresh_due),
+        .wr(SDRAM_TEST ? test_wr : (run ? (!pause_sdram_owner && cdi_wr) : boot_wr || dvc_wr)),
         .word_access(run ? cdi_word : 1'b1),
-        .burst(SDRAM_TEST ? test_rd : (run ? cdi_burst : boot_rd || dvc_rd)),
-        .refresh(run ? cdi_refresh : refresh_due),
+        .burst(SDRAM_TEST ? test_rd : (run ? (!pause_sdram_owner && cdi_burst) : boot_rd || dvc_rd)),
+        .refresh(run ? (pause_sdram_owner ? pause_sdram_refresh : cdi_refresh) : refresh_due),
         .dout(mem_out), .busy(mem_busy), .burstdata_valid(mem_valid), .initialized(sdram_initialized),
         .dram_a, .dram_ba, .dram_dq, .dram_dqm, .dram_clk, .dram_cke,
         .dram_ras_n, .dram_cas_n, .dram_we_n
@@ -346,6 +354,13 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire even_field, interlaced;
     wire [1:0] next_scaler_slot;
     wire signed [15:0] audio_left, audio_right;
+    wire av_paused;
+    wire pause_media, media_quiet;
+    wire disc_update, media_selection_pending;
+    wire [15:0] disc_update_id;
+    wire [31:0] disc_update_size;
+    reg disc_slots_complete = 0;
+    always @(posedge host_clk) if (!pause_busy) disc_slots_complete <= slots_complete;
     rgb888_s rgb;
 
     wire [31:0] cd_seek_lba;
@@ -354,13 +369,16 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire cd_stop_sector_delivery, cd_img_mount, cd_audio_disc;
     cdi_pocket_disc disc (
         .host_clk, .host_ready(host_reset_n),
-        .slot_request_write, .slot_id, .slot_write_ok(disc_slot_ok),
-        .slots_complete, .slot_update, .slot_update_id, .slot_update_size,
+        .slot_request_write(asset_write), .slot_id, .slot_write_ok(disc_slot_ok),
+        .slots_complete(pause_busy ? disc_slots_complete : slots_complete),
+        .slot_update(disc_update), .slot_update_id(disc_update_id), .slot_update_size(disc_update_size),
+        .media_selection_pending,
         .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data(bridge_wr_data),
         .path_selected(disc_path_selected), .path_rd_data(disc_path_rd_data),
         .target_read, .target_getfile, .target_openfile, .target_slot,
         .target_offset, .target_length, .target_done, .target_error, .disc_error,
-        .clk(clk30), .run, .reinsert_playable_disc, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
+        .clk(clk30), .run, .pause_request(pause_media), .pause_quiet(media_quiet),
+        .reinsert_playable_disc, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
         .initial_media_ready, .startup_disc_playable, .playable_disc_loaded,
@@ -404,6 +422,9 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         assign {cdi_addr, cdi_din, cdi_rd, cdi_wr, cdi_word, cdi_burst, cdi_refresh} = '0;
         assign {even_field, interlaced, next_scaler_slot} = '0;
         assign {audio_left, audio_right} = 32'd0;
+        assign av_paused = 0;
+        assign {pause_busy, paused, pause_media, pause_sdram_owner, pause_sdram_refresh, media_selection_pending} = '0;
+        assign {disc_update, disc_update_id, disc_update_size} = {slot_update, slot_update_id, slot_update_size};
         assign {nvram_ready, nvram_idle_cdi} = 2'b11;
         assign {nvram_slot_ok, nvram_selected, nvram_rd_data} = '0;
         assign {nvram_datatable_addr, nvram_datatable_wren} = '0;
@@ -413,14 +434,14 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         video_timing timing (
             .clk(clk30), .reset(1'b0), .sm(1'b0), .cf(1'b1), .st(1'b0),
             .cm(1'b0), .fd(1'b0), .hblank(hblank), .vblank(vblank),
-            .hsync(hsync), .vsync(vsync)
+            .hsync(hsync), .vsync(vsync), .mode_stable()
         );
     end else begin : console
     wire nvram_read_ack, nvram_read_ok;
     assign slot_read_ack = slot_request_read && (slot_read_id != 16'd3 || nvram_read_ack);
     assign slot_read_ok = slot_read_id != 16'd3 || nvram_read_ok;
     cdi_pocket_nvram nvram (
-        .host_clk, .host_reset_n, .slot_write(slot_request_write), .slot_write_id(slot_id),
+        .host_clk, .host_reset_n, .slot_write(asset_write), .slot_write_id(slot_id),
         .slot_size, .slot_write_ok(nvram_slot_ok), .slots_complete,
         .slot_read(slot_request_read), .slot_read_id,
         .slot_read_ack(nvram_read_ack), .slot_read_ok(nvram_read_ok), .ready(nvram_ready),
@@ -463,14 +484,31 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
                             cdi_buttons[2], cdi_buttons[3]};
     // Convert both APF axes from unsigned (center 0x80) to signed CD-i deltas.
     wire [15:0] analog_joystick = cdi_analog_pad_connected ? (cdi_left_stick ^ 16'h8080) : 16'd0;
+    wire av_step;
     pointing_device pad (
-        .clk(clk30), .mister_joystick(joystick), .mister_joystick_analog(analog_joystick),
+        .clk(clk30), .enable(av_step), .mister_joystick(joystick), .mister_joystick_analog(analog_joystick),
         .mister_mouse(25'd0), .rts(slave_rts), .overclock(1'b0), .speed_setting(3'd1),
         .serial_out(pad_tx)
     );
 
+    wire pause_clients, cpu_quiet, cdic_quiet, cdic_sector_quiet, pause_av, machine_reset;
+    cdi_pocket_pause_control pause_control (
+        .host_clk, .host_reset_n, .host_request(pause_request), .host_busy(pause_busy), .host_paused(paused),
+        .region_pending(region_setting_changed), .slot_write(slot_request_write),
+        .slot_update, .slot_update_id, .slot_update_size, .disc_update, .disc_update_id, .disc_update_size,
+        .media_selection_pending,
+        .clk(clk30), .reset(machine_reset), .pause_allowed(!dvc_requested_cdi && !dvc_ready),
+        .pause_clients, .cpu_quiet, .cdic_quiet, .pause_media, .media_quiet, .cdic_sector_quiet,
+        .pause_av, .av_quiet(av_paused), .memory_busy(mem_busy), .live_memory_request(cdi_rd || cdi_wr),
+        .refresh_due(cdi_refresh), .snapshot_owner(pause_sdram_owner), .snapshot_ready(),
+        .snapshot_refresh(pause_sdram_refresh)
+    );
+
     cditop machine (
         .clk30, .clk_audio, .clk_mpeg, .external_reset(!run), .tvmode_pal(!region_ntsc_boot),
+        .machine_reset, .cpu_pause_request(pause_clients), .cpu_pause_quiet(cpu_quiet),
+        .cdic_pause_quiet(cdic_quiet), .cdic_sector_quiet,
+        .av_pause_request(pause_av), .av_pause_quiet(av_paused), .av_step,
         .debug_disable_vcd_clock(1'b0), .debug_activate_vcd_filter(1'b0),
         .debug_uart_fake_space(1'b0), .debug_force_video_plane(2'b0),
         .audio_cd_in_tray(cd_audio_disc), .config_audio_mixing(3'd0),
@@ -515,7 +553,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .video_rgb, .video_hs, .video_vs, .video_de, .video_skip
     );
     cdi_pocket_audio audio_output (
-        .host_clk, .source_clk(clk30), .run, .left(audio_left), .right(audio_right),
+        .host_clk, .source_clk(clk30), .run(run && !av_paused), .left(audio_left), .right(audio_right),
         .audio_mclk, .audio_lrck, .audio_dac
     );
 endmodule

@@ -9,6 +9,7 @@
 module uc68hc05 (
     input clk30,
     input reset,
+    input enable,
     input [7:0] porta_in,
     output bit [7:0] porta_out,
     input [7:0] portb_in,
@@ -165,7 +166,7 @@ module uc68hc05 (
 
     bit clken = 0;
 
-    always_ff @(posedge clk30) begin
+    always_ff @(posedge clk30) if (enable || reset) begin
         if (reset) begin
             reset_after_memory_init <= 1;
             memory_reset_addr <= 0;
@@ -196,7 +197,8 @@ module uc68hc05 (
         end
     end
 
-    always_ff @(posedge clk30) begin
+    // Keep the synchronous read latch and RAM write at the same CPU phase.
+    always_ff @(posedge clk30) if (enable || reset || worm_wr) begin
         if (memory_wr) memory[memory_addr] <= memory_in;
         else memory_readout <= memory[memory_addr];
     end
@@ -291,6 +293,7 @@ module uc68hc05 (
     /*verilator tracing_off*/
     UR6805 slave_core (
         .clk(clk30),
+        .enable(enable),
         .clken(clken),
         .rst(!reset),
         .extirq(irq),
@@ -305,7 +308,7 @@ module uc68hc05 (
     /*verilator tracing_on*/
 
 
-    always_ff @(posedge clk30) begin
+    always_ff @(posedge clk30) if (enable || reset) begin
         if (reset) begin
             lastaddr <= 0;
             free_running_counter <= 0;
@@ -323,6 +326,9 @@ module uc68hc05 (
             serial_communications_status_register <= 8'b11000000;
             serial_periph_control_register <= 0;
             serial_peripheral_status_register <= 0;
+            spi.write <= 0;
+            spi.mosi <= 0;
+            serial_periph_miso_data <= 0;
         end else begin
             if (!clken) begin
                 lastaddr <= addr;

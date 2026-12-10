@@ -5,6 +5,7 @@
 
 module u3090mg (
     input clk,
+    input enable,
 
     input sda_in,
     output bit sda_out,
@@ -30,7 +31,7 @@ module u3090mg (
     bit sda_q;
     bit scl_q;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         sda_q <= sda;
         scl_q <= scl;
 

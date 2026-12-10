@@ -12,6 +12,7 @@ module cdi_pocket_disc #(
     input  wire        slot_update,
     input  wire [15:0] slot_update_id,
     input  wire [31:0] slot_update_size,
+    input  wire        media_selection_pending,
     input  wire        bridge_rd,
     input  wire        bridge_wr,
     input  wire [31:0] bridge_addr,
@@ -30,6 +31,8 @@ module cdi_pocket_disc #(
 
     input  wire        clk,
     input  wire        run,
+    input  wire        pause_request,
+    output wire        pause_quiet,
     input  wire        reinsert_playable_disc,
     input  wire        sector_tick,
     input  wire [31:0] seek_lba,
@@ -165,6 +168,10 @@ module cdi_pocket_disc #(
                        words_received < transfer_words;
     wire preparing;
     synch_3 preparing_sync(.i(preparing_host), .o(preparing), .clk(clk));
+    reg inhibit_reads_host = 0;
+    always @(posedge host_clk) inhibit_reads_host <= media_selection_pending || preparing_host;
+    wire inhibit_reads;
+    synch_3 media_selection_sync(.i(inhibit_reads_host), .o(inhibit_reads), .clk(clk));
 
     reg scan_path = 0, parse_cue = 0;
     wire path_done, path_ntsc, path_is_cue;
@@ -289,7 +296,7 @@ module cdi_pocket_disc #(
             queued_swap <= disc_updated && slot_update_id == SWAP_SLOT;
         end
         case (host_state)
-            HOST_IDLE: if (!new_media && host_ready) begin
+            HOST_IDLE: if (!new_media && !media_selection_pending && host_ready) begin
                 if (media_queued) begin
                     media_queued <= 0;
                     disc_error <= DISC_OK;
@@ -402,10 +409,10 @@ module cdi_pocket_disc #(
                     done_cleared <= 1;
                 if (target_done && done_cleared) begin
                     host_state <= HOST_IDLE;
-                    if (!media_queued && !new_media && !transfer_ok)
+                    if (!media_queued && !new_media && !media_selection_pending && !transfer_ok)
                         disc_error <= DISC_READ_FAILED;
                     if (read_kind == READ_SECTORS) begin
-                        response_ok <= transfer_ok && !media_queued && !new_media;
+                        response_ok <= transfer_ok && !media_queued && !new_media && !media_selection_pending;
                         response <= request_host;
                     end else if (!media_queued && !new_media) begin
                         host_state <= HOST_PUBLISH;
@@ -564,7 +571,14 @@ module cdi_pocket_disc #(
     reg [10:0] frame_word = 0;
     reg [5:0] word_clock = 0;
     reg [8:0] toc_frame = 0;
-    wire start_frame = sector_tick && !streaming && reading && !seek && !stop &&
+    // The caller stops new servo commands and serializes disc changes with capture.
+    // Leave both clocks running to finish the frame and consume the host response.
+    assign pause_quiet = pause_request && run && initial_media_ready &&
+                         !media_pending && !preparing && (mounted || disc_sectors == 0) && !mount &&
+                         !seek && !stop && (!cue_disc || !reading || track_ready) &&
+                         !streaming && !cd_data_valid && !delivered &&
+                         !filling && request == response_core;
+    wire start_frame = !pause_request && !inhibit_reads && sector_tick && !streaming && reading && !seek && !stop &&
                        !media_pending && !preparing && mounted && (!cue_disc || track_ready) &&
                        (toc || (in_track && (synthetic_gap || current_hit)));
 
@@ -679,7 +693,7 @@ module cdi_pocket_disc #(
             end
         end
 
-        if (sector_tick || seek)
+        if ((!pause_request && sector_tick) || seek)
             retry_wait <= 0;
         if (filling && response_core == request) begin
             filling <= 0;
@@ -693,7 +707,7 @@ module cdi_pocket_disc #(
         if (media_pending || preparing) begin
             cache_valid <= 0;
             discard_fill <= filling && response_core != request;
-        end else if (run && mounted && reading && !toc && in_track &&
+        end else if (!pause_request && !inhibit_reads && run && mounted && reading && !toc && in_track &&
                      (!cue_disc || (track_ready && !synthetic_gap)) &&
                      !filling && !retry_wait && !wanted_hit &&
                      {wanted_group, 2'b00} < file_sectors &&

@@ -4,6 +4,7 @@
 
 module audioplayer (
     input clk,
+    input enable,
     input sample_tick37,
     input sample_tick44,
     input reset,
@@ -46,6 +47,7 @@ module audioplayer (
 
     audiodecoder decoder (
         .clk(clk),
+        .enable,
         .reset(reset),
         .reset_filter_on_start(reset_filter_on_start),
         .mem_addr(mem_addr),
@@ -68,7 +70,7 @@ module audioplayer (
     wire [1:0] fifo_nearly_full;
     wire [1:0] fifo_nearly_empty;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         decoder_start <= 0;
         finished_buffer_playback <= 0;
 
@@ -130,6 +132,7 @@ module audioplayer (
 
     audiofifo fifo_left (
         .clk,
+        .enable,
         .reset,
         .in(xa_fifo_in[0]),
         .out(xa_fifo_out[0]),
@@ -138,6 +141,7 @@ module audioplayer (
     );
     audiofifo fifo_right (
         .clk,
+        .enable,
         .reset,
         .in(xa_fifo_in[1]),
         .out(xa_fifo_out[1]),
@@ -174,7 +178,7 @@ module audioplayer (
 
     bit finished_buffer_playback_latched;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         dc_bias_cnt <= dc_bias_cnt + 1;
 
         decoder_idle_q <= decoder_idle;

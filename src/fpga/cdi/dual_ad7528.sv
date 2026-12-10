@@ -1,5 +1,6 @@
 module dual_ad7528_attenuation (
     input clk,
+    input enable,
 
     // Connection to SLAVE GPIOs
     input datadac,  // Selects DAC A/B and is data for shift register
@@ -35,7 +36,7 @@ module dual_ad7528_attenuation (
     // Implements 7512, a 74HC164
     // Data is shifted in Q0 and continues to Q7
     bit [7:0] shiftreg;
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         clkdac_q <= clkdac;
 
         if (!clkdac_q && clkdac) begin
@@ -66,7 +67,7 @@ module dual_ad7528_attenuation (
     // We are losing a little bit of resolution with this...
     wire [7:0] scaled_shiftreg = shiftreg * 9 / 16;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         csdac1n_q <= csdac1n;
         csdac2n_q <= csdac2n;
 
@@ -146,7 +147,7 @@ module dual_ad7528_attenuation (
     // hardware. This configuration shall establish the order which
     // one would expect from an Audio CD which is also consistent
     // with the panning of Zelda's Adventure
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         case (state)
             CDIC_LEFT_A: begin
                 audio_left_out <= temp_clipped[23:8];

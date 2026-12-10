@@ -5,6 +5,7 @@
 
 module display_file_reader (
     input clk,
+    input enable,
     input reset,
     input st,
     input hsync,
@@ -62,7 +63,7 @@ module display_file_reader (
         if (burst_index > 0 && vsr[2:1] == 0) burst_overflow = burstdata_valid;
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (reset) begin
             as <= 0;
             state <= IDLE;
@@ -114,7 +115,7 @@ module display_file_reader (
 
     bit [8:0] pixelcounter;
     wire line_ended = pixelcounter >= (st ? 360 : 384);
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (hsync) pixelcounter <= 0;
         else if (out.write && out.strobe) pixelcounter <= pixelcounter + 1;
     end
@@ -128,7 +129,7 @@ module display_file_reader (
         indizes_equal_during_write_d = write_index == read_index_d && din_valid;
     end
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
 
         if (reset || reload_vsr) begin
             write_index <= 0;

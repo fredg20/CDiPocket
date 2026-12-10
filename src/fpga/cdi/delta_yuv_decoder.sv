@@ -4,6 +4,7 @@
 
 module delta_yuv_decoder (
     input clk,
+    input enable,
     input reset,
     input st,
     pixelstream src,
@@ -127,7 +128,7 @@ module delta_yuv_decoder (
 
     bit [1:0] delayed_write;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (enable) begin
         if (strobe) write <= 0;
 
         if (reset) begin

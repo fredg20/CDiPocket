@@ -4,6 +4,9 @@
 module scc68070 (
     input clk,
     input reset,
+    input pause_request,
+    output pause_quiet,
+    input peripheral_step,
     input audio_prefetch_reset,
     input audio_prefetch_room,
     input audio_dma_request,
@@ -63,6 +66,10 @@ module scc68070 (
     wire internal_UDSn;
     wire internal_nWr;
     bit clkena_in  /*verilator public_flat_rd*/;
+    bit cpu_cycle_pending;
+    wire cpu_owns_bus = !req1 && !req2;
+    wire cpu_held = pause_request && !cpu_cycle_pending && !reset;
+    assign pause_quiet = cpu_held;
 
 `ifdef VERILATOR
     // Simulation-only: clkena_in is TG68K's existing bus-stall enable.
@@ -121,8 +128,8 @@ module scc68070 (
     // Supervisor mode can be extracted using FC2
     wire soc_periph = internal_addr[31:30] == 2'b10 && fc[2];
 
-    wire internal_lds = !internal_LDSn;
-    wire internal_uds = !internal_UDSn;
+    wire internal_lds = !internal_LDSn && !cpu_held;
+    wire internal_uds = !internal_UDSn && !cpu_held;
 
     wire lir_cs = soc_periph && addr[15:1] == 15'h0800;
     wire i2c_cs = soc_periph && addr[15:1] >= 15'h1000 && addr[15:1] <= 15'h1004;
@@ -137,7 +144,7 @@ module scc68070 (
     bit [2:0] ipl_q;
     bit [7:0] autovector_lut;
 
-    wire irq_ack = (fc == 3'b111);
+    wire irq_ack = fc == 3'b111 && !cpu_held;
     wire [2:0] ack_ipl = addr[3:1];
 
     wire autovector = autovector_lut[ack_ipl];
@@ -209,7 +216,7 @@ module scc68070 (
     assign iack4 = in4 && irq_ack && ack_ipl == 4;
     assign iack5 = in5 && irq_ack && ack_ipl == 5;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             ipl_q <= 0;
             autovector_q <= 0;
@@ -297,7 +304,7 @@ module scc68070 (
     bit [15:0] timer1;  // unused in the CD-i
     bit [15:0] timer2;  // unused in the CD-i
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             timer_status_register.t0_ov <= 0;
         end else if (timer0 == 16'hffff) begin
@@ -313,7 +320,7 @@ module scc68070 (
     localparam bit [7:0] kTicksPerTimer0Digit = (96 * 2);
     bit [7:0] timer0_internal_cnt = 0;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             timer0 <= 0;
             timer0_internal_cnt <= 0;
@@ -337,7 +344,7 @@ module scc68070 (
 
     wire memory_access = !skipFetch && bus_ack && (internal_lds || internal_uds);
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             lir <= 0;
             picr1 <= 0;
@@ -464,7 +471,7 @@ module scc68070 (
 
     bit [26:0] debug_uart_fake_space_cnt = 0;
     bit debug_uart_fake_space_timed = 0;
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             debug_uart_fake_space_cnt <= 0;
         end else if (debug_uart_fake_space_cnt < 27'd25000000) begin
@@ -484,6 +491,7 @@ module scc68070 (
     ) uart_rx_inst (
         .clk          (clk),
         .rst_n        (!reset),
+        .enable       (peripheral_step),
         .rx_data      (uart_rx_data),
         .rx_data_valid(uart_rx_data_valid),
         .rx_data_ready(1'b1),                // always ready
@@ -497,13 +505,14 @@ module scc68070 (
     ) uart_tx_inst (
         .clk(clk),
         .rst_n(!reset),
+        .enable(peripheral_step),
         .tx_data(uart_transmit_holding_register),
         .tx_data_valid(uart_tx_data_valid),
         .tx_data_ready(uart_tx_data_ready),
         .tx_pin(uart_tx)
     );
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         if (reset) begin
             uart_receive_holding_register <= 0;
             uart_receive_holding_valid <= 0;
@@ -591,8 +600,7 @@ module scc68070 (
 
     assign done_out = (req1 && ack1 && dma[0].memory_transfer_counter == 0) || (req2 && ack2 && dma[1].memory_transfer_counter == 0);
 
-    always_ff @(posedge clk) begin
-
+    always_ff @(posedge clk) if (peripheral_step || reset) begin
         int i;
         for (i = 0; i < 2; i++) begin
             if (reset) begin
@@ -650,6 +658,16 @@ module scc68070 (
 
     assign ack1 = req1;
     assign ack2 = req2;
+
+    // An access presented to a peripheral must consume its acknowledgement.
+    // Once it does, mask the next cycle, including the on-chip register strobes.
+    // DMA keeps ownership of its own cycle while the CPU is held.
+    always_ff @(posedge clk) begin
+        if (reset)
+            cpu_cycle_pending <= 0;
+        else if (cpu_owns_bus)
+            cpu_cycle_pending <= (as || (irq_ack && (internal_lds || internal_uds))) && !clkena_in;
+    end
 
     always_comb begin
         int i;
@@ -729,8 +747,7 @@ module scc68070 (
             internal_data_in = 16'd56 + 16'(ack_ipl);
         end
 
-        // DMA requests deactivate the CPU
-        if (req1 || req2) begin
+        if (!cpu_owns_bus || cpu_held) begin
             clkena_in = 0;
         end
     end
