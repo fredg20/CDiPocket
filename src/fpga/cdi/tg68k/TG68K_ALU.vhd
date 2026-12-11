@@ -73,7 +73,12 @@ generic(
 		Flags						: buffer std_logic_vector(7 downto 0);
 		c_out						: buffer std_logic_vector(2 downto 0);
 		addsub_q					: buffer std_logic_vector(31 downto 0);
-		ALUout					: out std_logic_vector(31 downto 0)
+		ALUout					: out std_logic_vector(31 downto 0);
+		snapshot_hold     : in std_logic;
+		snapshot_write    : in std_logic;
+		snapshot_index    : in natural range 0 to 63;
+		snapshot_data_in  : in tg68k_word;
+		snapshot_data_out : out tg68k_word
 	);
 end TG68K_ALU;
 
@@ -203,7 +208,26 @@ architecture logic of TG68K_ALU is
 	signal bs_X					: std_logic;  
 
 
+	signal bf_ext_register : std_logic_vector(7 downto 0);
+	signal snapshot_words : tg68k_words(TG68K_KERNEL_WORDS to TG68K_SNAPSHOT_WORDS - 1);
+
 BEGIN
+
+	bf_ext_out <= bf_ext_register;
+	snapshot_data_out <= snapshot_words(snapshot_index)
+	                     when snapshot_index >= TG68K_KERNEL_WORDS and snapshot_index < TG68K_SNAPSHOT_WORDS
+	                     else (others => '0');
+	snapshot_words(47) <= "00" & last_Flags1 & asl_VFlag & Flags & bf_ext_register & bf_s32 & bf_d32 & bf_fffo &
+		bf_exts & bf_ins & bf_bchg & bf_bset & bset & bchg;
+	snapshot_words(48) <= mulu_reg(31 downto 0);
+	snapshot_words(49) <= mulu_reg(63 downto 32);
+	snapshot_words(50) <= "0000000000000000000000000" & div_over(32) & div_neg & OP1_sign & nozero &
+		signedOP & to_stdulogic(V_Flag) & FAsign;
+	snapshot_words(51) <= div_reg(31 downto 0);
+	snapshot_words(52) <= div_reg(63 downto 32);
+	snapshot_words(53) <= div_over(31 downto 0);
+	snapshot_words(54) <= result_div(31 downto 0);
+	snapshot_words(55) <= result_div(63 downto 32);
 -----------------------------------------------------------------------------
 -- set OP1in
 -----------------------------------------------------------------------------
@@ -414,6 +438,10 @@ PROCESS (clk, exe_opcode, OP1out, OP2out, reg_QB, one_bit_in, bchg, bset, bit_Nu
 					WHEN OTHERS => NULL;			
 				END CASE;
 			END IF;
+			if snapshot_hold = '1' and snapshot_write = '1' and snapshot_index = 47 then
+				bchg <= snapshot_data_in(0);
+				bset <= snapshot_data_in(1);
+			end if;
 		END IF;		
 		
 		IF exe_opcode(8)='0' THEN
@@ -469,8 +497,18 @@ PROCESS (clk, mux, mask, bitnr, bf_ins, bf_bchg, bf_bset, bf_exts, bf_shift, inm
 				IF opcode(4 downto 3)="00" THEN
 					bf_d32 <= '1';
 				END IF;
-				bf_ext_out <= result(39 downto 32);
+				bf_ext_register <= result(39 downto 32);
 			END IF;
+			if snapshot_hold = '1' and snapshot_write = '1' and snapshot_index = 47 then
+				bf_bset <= snapshot_data_in(2);
+				bf_bchg <= snapshot_data_in(3);
+				bf_ins <= snapshot_data_in(4);
+				bf_exts <= snapshot_data_in(5);
+				bf_fffo <= snapshot_data_in(6);
+				bf_d32 <= snapshot_data_in(7);
+				bf_s32 <= snapshot_data_in(8);
+				bf_ext_register <= snapshot_data_in(16 downto 9);
+			end if;
 		END IF;
 		
 		IF bf_ins='1' THEN
@@ -954,7 +992,8 @@ PROCESS (exe_opcode, OP1out, Flags, rot_bits, rot_msb, rot_lsb, rot_rot, exec, B
 			-- for non-binary simulation values.
 			WHEN OTHERS => msb <= '0';
 		END CASE;
-		result_bs <= std_logic_vector(unsigned('0'&X"00000000"&vector) sll to_integer(unsigned(bit_nr(5 downto 0)))); 
+		result_bs <= std_logic_vector(unsigned(std_logic_vector'('0' & X"00000000" & vector)) sll
+		                              to_integer(unsigned(bit_nr(5 downto 0))));
 
   end process;
 
@@ -1005,7 +1044,7 @@ PROCESS (clk, Reset, exe_opcode, exe_datatype, Flags, last_data_read, OP2out, fl
 		END IF;
 		
 		IF rising_edge(clk) THEN		
-			IF Reset='1' THEN
+			IF Reset='1' AND snapshot_hold='0' THEN
 				Flags(7 downto 0) <= "00000000"; 
 			ELSIF clkena_lw = '1' THEN
 				IF exec(directSR)='1' OR set_stop='1' THEN
@@ -1112,6 +1151,11 @@ PROCESS (clk, Reset, exe_opcode, exe_datatype, Flags, last_data_read, OP2out, fl
 				END IF;	
 			END IF;	
 			Flags(7 downto 5) <= "000";
+			if snapshot_hold = '1' and snapshot_write = '1' and snapshot_index = 47 then
+				Flags <= snapshot_data_in(24 downto 17);
+				asl_VFlag <= snapshot_data_in(25);
+				last_Flags1 <= snapshot_data_in(29 downto 26);
+			end if;
 		END IF;	
 	END PROCESS;
 	
@@ -1238,6 +1282,17 @@ PROCESS (clk)
 					mulu_reg(31 downto 0) <= result_mulu(63 downto 32);
 				END IF;
 			END IF;
+			if snapshot_hold = '1' and snapshot_write = '1' then
+				case snapshot_index is
+					when 48 =>
+						mulu_reg(31 downto 0) <= snapshot_data_in(31 downto 0);
+					when 49 =>
+						mulu_reg(63 downto 32) <= snapshot_data_in(31 downto 0);
+					when 50 =>
+						FAsign <= snapshot_data_in(0);
+					when others => null;
+				end case;
+			end if;
 		END IF;
 	END PROCESS;
 		
@@ -1336,6 +1391,28 @@ PROCESS (clk)
 					END IF;	
 				END IF;
 			END IF;
+			if snapshot_hold = '1' and snapshot_write = '1' then
+				case snapshot_index is
+					when 50 =>
+						V_Flag <= to_bit(snapshot_data_in(1));
+						signedOP <= snapshot_data_in(2);
+						nozero <= snapshot_data_in(3);
+						OP1_sign <= snapshot_data_in(4);
+						div_neg <= snapshot_data_in(5);
+						div_over(32) <= snapshot_data_in(6);
+					when 51 =>
+						div_reg(31 downto 0) <= snapshot_data_in(31 downto 0);
+					when 52 =>
+						div_reg(63 downto 32) <= snapshot_data_in(31 downto 0);
+					when 53 =>
+						div_over(31 downto 0) <= snapshot_data_in(31 downto 0);
+					when 54 =>
+						result_div(31 downto 0) <= snapshot_data_in(31 downto 0);
+					when 55 =>
+						result_div(63 downto 32) <= snapshot_data_in(31 downto 0);
+					when others => null;
+				end case;
+			end if;
 		END IF;
 	END PROCESS;
 END;

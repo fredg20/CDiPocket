@@ -20,7 +20,11 @@ module mk48t08b (
     input nvram_allow_cpu_access,
 
     // RTC MSM6242B
-    input [64:0] hps_rtc
+    input [64:0] hps_rtc,
+    input snapshot_rtc_write,
+    input snapshot_rtc_high,
+    input [31:0] snapshot_rtc_in,
+    output wire [31:0] snapshot_rtc_out
 );
     localparam bit [12:0] kYearAdr = 13'h1fff;
     localparam bit [12:0] kMonthAdr = 13'h1ffe;
@@ -35,13 +39,28 @@ module mk48t08b (
     // 8 kB of NVRAM
     wire [7:0] nvram_readout;
 
-    // hps_rtc is constant and only set at core start
-    // The OS of the CD-i only reads the time once and keeps track of time itself afterwards
-    // No need to calculate a wall clock here
+    // The CD-i OS reads the wall clock and then keeps its own time. A restored
+    // date applies until the host supplies a different clock value.
+    bit rtc_restored = 0;
+    bit [55:0] restored_rtc, rtc_at_restore;
+    bit [31:0] rtc_restore_low;
+    wire rtc_use_restored = rtc_restored && hps_rtc[55:0] == rtc_at_restore;
+    wire [55:0] rtc_value = rtc_use_restored ? restored_rtc : hps_rtc[55:0];
+    assign snapshot_rtc_out = snapshot_rtc_high ? {8'd0, rtc_value[55:32]} : rtc_value[31:0];
+    always_ff @(posedge clk) begin
+        if (snapshot_rtc_write && !reset) begin
+            if (snapshot_rtc_high) begin
+                rtc_at_restore <= hps_rtc[55:0];
+                restored_rtc <= {snapshot_rtc_in[23:0], rtc_restore_low};
+                rtc_restored <= 1;
+            end else rtc_restore_low <= snapshot_rtc_in;
+        end else if (!rtc_use_restored) rtc_restored <= 0;
+    end
+
     always_comb begin
         case (cpu_address)
             kYearAdr: begin
-                cpu_dout = hps_rtc[47:40];  // BCD Year 00-99
+                cpu_dout = rtc_value[47:40];  // BCD Year 00-99
 
                 // There is a special case to catch here
                 // A MiSTer without internet or RTC will start at the year 1970
@@ -49,14 +68,14 @@ module mk48t08b (
                 // If xx70 is detected, we will correct that to xx94
                 if (cpu_dout == 8'h70) cpu_dout = 8'h94;
             end
-            kMonthAdr: cpu_dout = hps_rtc[39:32];  // BCD Month 01-12
-            kDateAdr: cpu_dout = hps_rtc[31:24];  // BCD Day of the month 01-31
+            kMonthAdr: cpu_dout = rtc_value[39:32];  // BCD Month 01-12
+            kDateAdr: cpu_dout = rtc_value[31:24];  // BCD Day of the month 01-31
             // According to the datasheet of the MSM6242B, the Day of week is 00-06
             // We increment by 1 to adapt it to the expected format
-            kDayAdr: cpu_dout = hps_rtc[55:48] + 1;  // BCD Day of the week 01-07
-            kHoursAdr: cpu_dout = hps_rtc[23:16];  // BCD Hours 00-23
-            kMinutesAdr: cpu_dout = hps_rtc[15:8];  // BCD Minutes 00-59
-            kSecondsAdr: cpu_dout = hps_rtc[7:0];  // BCD Seconds 00-59
+            kDayAdr: cpu_dout = rtc_value[55:48] + 1;  // BCD Day of the week 01-07
+            kHoursAdr: cpu_dout = rtc_value[23:16];  // BCD Hours 00-23
+            kMinutesAdr: cpu_dout = rtc_value[15:8];  // BCD Minutes 00-59
+            kSecondsAdr: cpu_dout = rtc_value[7:0];  // BCD Seconds 00-59
             kControlAdr: begin
                 // Just use RAM
                 cpu_dout = nvram_readout;

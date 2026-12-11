@@ -11,6 +11,11 @@ module cdic (
     input clk,
     input reset,
     input av_step,
+    input snapshot_hold,
+    input snapshot_write,
+    input [13:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
 
     // CPU interface
     input [23:1] address,
@@ -137,6 +142,11 @@ module cdic (
 
     // 16 kB of CDIC memory
 
+    wire snapshot_access = snapshot_hold && !av_step && !reset && dma_quiet && command_quiet && sector_quiet;
+    wire snapshot_store = snapshot_access && snapshot_write;
+    wire snapshot_ram = snapshot_access && !snapshot_addr[13];
+    wire snapshot_audio = snapshot_access && snapshot_addr[13:8] == 6'h21;
+    wire [31:0] snapshot_audio_data;
     wire [15:0] mem_cpu_readout;
     wire [12:0] mem_cpu_addr = (req && ack) ? dma_control_register[13:1] : address[13:1];
     wire [15:0] mem_cpu_data = din;
@@ -154,28 +164,40 @@ module cdic (
     // TODO This is not yet confirmed
     wire mem_cd_hps_we = cd_data_valid && (sector_word_index >= 8 || read_raw) && use_sector_data;
 
-    wire [15:0] mem_cdic_readout;
+    wire [15:0] mem_cdic_ram_q;
+    bit [15:0] restored_audio_word;
+    bit restored_audio_pending;
+    wire [15:0] mem_cdic_readout = restored_audio_pending ? restored_audio_word : mem_cdic_ram_q;
     bit [15:0] mem_cdic_data;
     bit [12:0] mem_cdic_addr;
     bit mem_cdic_we;
 
     cdic_dual_port_memory mem (
         .clk(clk),
-        .enable(av_step || reset),
+        .enable_a(av_step || reset || snapshot_ram), .enable_b(av_step || reset),
 
         // CPU side interface
-        .data_a(mem_cpu_data),
-        .addr_a(mem_cpu_addr),
-        .we_a(mem_cpu_we || mem_dma_we),
+        .data_a(snapshot_ram ? snapshot_data_in[15:0] : mem_cpu_data),
+        .addr_a(snapshot_ram ? snapshot_addr[12:0] : mem_cpu_addr),
+        .we_a(snapshot_ram ? snapshot_write : mem_cpu_we || mem_dma_we),
         .q_a(mem_cpu_readout),
 
         // CDIC side interface
         .data_b(mem_cdic_data),
         .addr_b(mem_cdic_addr),
         .we_b(mem_cdic_we),
-        .q_b(mem_cdic_readout)
+        .q_b(mem_cdic_ram_q)
     );
 
+    // A decoder may already have acknowledged a RAM read at the pause point.
+    // Replay the saved port B result for that cycle, then use the live RAM.
+    always_ff @(posedge clk) begin
+        if (av_step || reset) restored_audio_pending <= 0;
+        else if (snapshot_store && snapshot_addr == 14'h200c) begin
+            restored_audio_word <= snapshot_data_in[15:0];
+            restored_audio_pending <= 1;
+        end
+    end
 
     bit [12:0] mem_cd_audio_addr;  // Address for CDIC memory
     bit mem_cd_audio_rd;
@@ -210,6 +232,8 @@ module cdic (
     audioplayer adpcm (
         .clk(clk),
         .enable(av_step || reset),
+        .snapshot_access(snapshot_audio), .snapshot_write,
+        .snapshot_addr(snapshot_addr[7:0]), .snapshot_data_in, .snapshot_data_out(snapshot_audio_data),
         .sample_tick37,
         .sample_tick44,
         .reset(reset),
@@ -911,6 +935,58 @@ module cdic (
                 end
             end
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            14'h2000: {audio_channel_register, command_register} <= snapshot_data_in;
+            14'h2001: channel_register <= snapshot_data_in;
+            14'h2002: time_register <= snapshot_data_in;
+            14'h2003: {data_buffer_register, x_buffer_register} <= snapshot_data_in;
+            14'h2004: {audio_buffer_register, audio_control_register} <= snapshot_data_in;
+            14'h2005: begin
+                interrupt_vector_register <= snapshot_data_in[31:16];
+                dma_control_register <= {1'b0, snapshot_data_in[14:0]};
+            end
+            14'h2006: file_register <= snapshot_data_in[15:0];
+            14'h2007: cd_seek_lba <= snapshot_data_in;
+            14'h2008: {header_timecode1, header_timecode2} <= snapshot_data_in;
+            14'h2009: begin
+                {header_submode, header_coding, fail_too_much_data, fail_not_enough_words, audio_abort_playback,
+                 audio_stop_playback, audio_start_playback, read_raw, read_cdda, read_mode2, header_mode2,
+                 file_match, audio_channel_match, channel_match, audio_target_buffer, data_target_buffer,
+                 use_sector_data} <= snapshot_data_in[30:0];
+            end
+            14'h200a: {cd_reading_active, sector_word_index, cd_data_target_adr} <= snapshot_data_in[28:0];
+            14'h200b: {xbuf15_set_cnt, dbuf15_reset_cnt} <= snapshot_data_in[5:0];
+            default: ;
+        endcase
+    end
+
+    always_comb begin
+        snapshot_data_out = 0;
+        if (snapshot_ram) snapshot_data_out = {16'd0, mem_cpu_readout};
+        else if (snapshot_audio) snapshot_data_out = snapshot_audio_data;
+        else if (snapshot_access) begin
+            case (snapshot_addr)
+                14'h2000: snapshot_data_out = {audio_channel_register, command_register};
+                14'h2001: snapshot_data_out = channel_register;
+                14'h2002: snapshot_data_out = time_register;
+                14'h2003: snapshot_data_out = {data_buffer_register, x_buffer_register};
+                14'h2004: snapshot_data_out = {audio_buffer_register, audio_control_register};
+                14'h2005: snapshot_data_out = {interrupt_vector_register, dma_control_register};
+                14'h2006: snapshot_data_out = {16'd0, file_register};
+                14'h2007: snapshot_data_out = cd_seek_lba;
+                14'h2008: snapshot_data_out = {header_timecode1, header_timecode2};
+                14'h2009: snapshot_data_out = {1'b0, header_submode, header_coding, fail_too_much_data,
+                                              fail_not_enough_words, audio_abort_playback, audio_stop_playback,
+                                              audio_start_playback, read_raw, read_cdda, read_mode2, header_mode2,
+                                              file_match, audio_channel_match, channel_match, audio_target_buffer,
+                                              data_target_buffer, use_sector_data};
+                14'h200a: snapshot_data_out = {3'd0, cd_reading_active, sector_word_index, cd_data_target_adr};
+                14'h200b: snapshot_data_out = {26'd0, xbuf15_set_cnt, dbuf15_reset_cnt};
+                14'h200c: snapshot_data_out = {16'd0, mem_cdic_readout};
+                default: ;
+            endcase
+        end
     end
 
     always_comb begin
@@ -982,7 +1058,8 @@ endmodule
 // to ensure that this is indeed a True Dual-Port RAM with Single Clock
 module cdic_dual_port_memory (
     input clk,
-    input enable,
+    input enable_a,
+    input enable_b,
     input [15:0] data_a,
     input [15:0] data_b,
     input [12:0] addr_a,
@@ -996,7 +1073,7 @@ module cdic_dual_port_memory (
     bit [15:0] ram[8192]  /*verilator public_flat_rw*/;
 
     // Port A
-    always @(posedge clk) if (enable) begin
+    always @(posedge clk) if (enable_a) begin
         if (we_a) begin
             ram[addr_a] = data_a;
         end
@@ -1004,7 +1081,7 @@ module cdic_dual_port_memory (
     end
 
     // Port B
-    always @(posedge clk) if (enable) begin
+    always @(posedge clk) if (enable_b) begin
         if (we_b) begin
             ram[addr_b] = data_b;
         end

@@ -15,7 +15,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
     reg play_direct = 0, play_selected = 0, testing_play = 0;
     bit use_bios_image;
     reg [15:0] bios_image [0:ROM_BYTES/2-1];
-    wire play_pending;
+    wire play_pending, play_applied;
     wire [31:0] rom_crc;
     integer play_writes = 0;
     wire [2:0] error_code;
@@ -34,7 +34,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
         .host_ok, .host_complete(complete), .bridge_addr, .bridge_wr, .bridge_data,
         .clk, .reset, .busy, .refresh_due(refresh), .mem_data(dout), .mem_valid(valid),
         .address, .write_word(din), .rd, .wr, .ready, .error, .error_code,
-        .rom_crc, .play_direct, .play_selected, .play_pending
+        .rom_crc, .play_direct, .play_selected, .play_pending, .play_applied
     );
 
     wire [12:0] a;
@@ -144,6 +144,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
     endfunction
 
     task automatic check_play_image(input bit patched);
+        if (play_applied !== patched) $fatal(1, "Exported BIOS patch flag disagrees with the image");
         for (integer i = 0; i < ROM_BYTES/2; i++) begin
             if (memory[i] !== (patched ? play_pattern(i) : pattern(i)))
                 $fatal(1, "Incorrect play module word at index %h", i);
@@ -154,6 +155,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
         reg short_upload, flood;
         string bios_path;
         int first_play_writes;
+        reg [31:0] original_crc;
         use_bios_image = $value$plusargs("BIOS_WORDS=%s", bios_path);
         if (use_bios_image) $readmemh(bios_path, bios_image);
         short_upload = $test$plusargs("SHORT");
@@ -205,6 +207,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
             $display("PASS: manual startup restores the player shell before leaving reset");
         end
         if ($test$plusargs("PLAY") && !DVC && ready) begin
+            original_crc = rom_crc;
             testing_play = 1;
             play_direct = 1;
             play_selected = 1;
@@ -221,6 +224,7 @@ module cdi_bios_loader_tb #(parameter DVC = 0);
             if (!play_pending) $fatal(1, "CPU could leave reset before restoring the BIOS");
             wait (!play_pending);
             check_play_image(0);
+            if (rom_crc !== original_crc) $fatal(1, "Autoplay changed the original BIOS CRC");
 
             // Cancel a request after two writes. Neither direction may end
             // half-written or let the player execute a partially patched image.
@@ -257,7 +261,8 @@ endmodule
 module dcfifo #(
     parameter intended_device_family = "", parameter lpm_numwords = 256,
     parameter lpm_width = 32, parameter lpm_widthu = 8, parameter lpm_showahead = "",
-    parameter overflow_checking = "", parameter underflow_checking = "", parameter use_eab = ""
+    parameter overflow_checking = "", parameter underflow_checking = "", parameter use_eab = "",
+    parameter read_aclr_synch = "", parameter write_aclr_synch = ""
 ) (
     input wire wrclk, wrreq, rdclk, rdreq, aclr,
     input wire [lpm_width-1:0] data,
@@ -269,9 +274,11 @@ module dcfifo #(
     assign wrfull = write_index - read_index == lpm_numwords;
     assign rdempty = write_index == read_index;
     assign q = model[read_index[lpm_widthu-1:0]];
-    always @(posedge wrclk) if (wrreq && !wrfull) begin
+    always @(posedge wrclk or posedge aclr) if (aclr) write_index <= 0;
+    else if (wrreq && !wrfull) begin
         model[write_index[lpm_widthu-1:0]] <= data;
         write_index <= write_index + 1;
     end
-    always @(posedge rdclk) if (rdreq && !rdempty) read_index <= read_index + 1;
+    always @(posedge rdclk or posedge aclr) if (aclr) read_index <= 0;
+    else if (rdreq && !rdempty) read_index <= read_index + 1;
 endmodule

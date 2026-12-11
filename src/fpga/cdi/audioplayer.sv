@@ -8,6 +8,11 @@ module audioplayer (
     input sample_tick37,
     input sample_tick44,
     input reset,
+    input snapshot_access,
+    input snapshot_write,
+    input [7:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
 
     output bit [12:0] mem_addr,
     output bit mem_rd,
@@ -44,11 +49,17 @@ module audioplayer (
     bit decoder_start  /*verilator public_flat_rd*/ = 0;
 
     wire reset_filter_on_start;
+    wire snapshot_decoder = snapshot_addr[7:3] == 5'd1;
+    wire snapshot_fifo_left = snapshot_addr >= 8'd32 && snapshot_addr <= 8'd97;
+    wire snapshot_fifo_right = snapshot_addr >= 8'd128 && snapshot_addr <= 8'd193;
+    wire [31:0] snapshot_decoder_data, snapshot_left_data, snapshot_right_data;
 
     audiodecoder decoder (
         .clk(clk),
         .enable,
         .reset(reset),
+        .snapshot_write(snapshot_access && snapshot_write && snapshot_decoder),
+        .snapshot_addr(snapshot_addr[2:0]), .snapshot_data_in, .snapshot_data_out(snapshot_decoder_data),
         .reset_filter_on_start(reset_filter_on_start),
         .mem_addr(mem_addr),
         .mem_data(mem_data),
@@ -106,6 +117,8 @@ module audioplayer (
                     playback_request_addr <= playback_request_addr == 13'h1400 ? 13'h1900 : 13'h1400;
             end
         end
+    end else if (snapshot_access && snapshot_write && snapshot_addr == 8'd0) begin
+        {finished_buffer_playback, playback_active, decoder_start, playback_request_addr} <= snapshot_data_in[15:0];
     end
 
 
@@ -134,6 +147,8 @@ module audioplayer (
         .clk,
         .enable,
         .reset,
+        .snapshot_access(snapshot_access && snapshot_fifo_left), .snapshot_write,
+        .snapshot_addr(7'(snapshot_addr - 8'd32)), .snapshot_data_in, .snapshot_data_out(snapshot_left_data),
         .in(xa_fifo_in[0]),
         .out(xa_fifo_out[0]),
         .nearly_full(fifo_nearly_full[0]),
@@ -143,6 +158,8 @@ module audioplayer (
         .clk,
         .enable,
         .reset,
+        .snapshot_access(snapshot_access && snapshot_fifo_right), .snapshot_write,
+        .snapshot_addr(snapshot_addr[6:0]), .snapshot_data_in, .snapshot_data_out(snapshot_right_data),
         .in(xa_fifo_in[1]),
         .out(xa_fifo_out[1]),
         .nearly_full(fifo_nearly_full[1]),
@@ -235,6 +252,29 @@ module audioplayer (
 
             if (sample_tick37) sample_toggle18 <= !sample_toggle18;
         end
+    end else if (snapshot_access && snapshot_write) begin
+        case (snapshot_addr)
+            1: begin
+                {xa_fifo_out[1].strobe, xa_fifo_out[0].strobe, dc_bias_cnt, decoder_idle_q, sample_toggle18,
+                 audio_fifo_output_enabled, audio_fifo_output_enabled_next_sample_tick,
+                 finished_buffer_playback_latched} <= snapshot_data_in[11:0];
+            end
+            2: {audio_left, audio_right} <= snapshot_data_in;
+            default: ;
+        endcase
     end
 
+    always_comb begin
+        if (snapshot_decoder) snapshot_data_out = snapshot_decoder_data;
+        else if (snapshot_fifo_left) snapshot_data_out = snapshot_left_data;
+        else if (snapshot_fifo_right) snapshot_data_out = snapshot_right_data;
+        else case (snapshot_addr)
+            0: snapshot_data_out = {16'd0, finished_buffer_playback, playback_active, decoder_start, playback_request_addr};
+            1: snapshot_data_out = {20'd0, xa_fifo_out[1].strobe, xa_fifo_out[0].strobe, dc_bias_cnt,
+                                    decoder_idle_q, sample_toggle18, audio_fifo_output_enabled,
+                                    audio_fifo_output_enabled_next_sample_tick, finished_buffer_playback_latched};
+            2: snapshot_data_out = {audio_left, audio_right};
+            default: snapshot_data_out = 0;
+        endcase
+    end
 endmodule

@@ -32,7 +32,8 @@ module cdi_bios_loader #(
     output wire [31:0] rom_crc,
     input  wire        play_direct,
     input  wire        play_selected,
-    output wire        play_pending
+    output wire        play_pending,
+    output reg         play_applied = 0
 );
     localparam BRIDGE_ADDR_BITS = $clog2(ROM_BYTES);
     localparam MEMORY_ADDR_BITS = $clog2(ROM_BYTES / 2);
@@ -96,7 +97,7 @@ module cdi_bios_loader #(
     reg [31:0] write_crc = 32'hFFFFFFFF, read_crc = 32'hFFFFFFFF;
     assign rom_crc = write_crc;
     reg crc_error = 0;
-    reg play_applied = 0, play_install = 0;
+    reg play_install = 0;
     reg [2:0] play_word = 0;
     reg [15:0] play_original [0:4];
     localparam [24:0] PLAY_ENTRY = 25'h46611a, PLAY_CRC = 25'h47e8be;

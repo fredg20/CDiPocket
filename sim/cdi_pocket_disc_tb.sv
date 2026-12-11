@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 
-module cdi_pocket_disc_tb;
+module cdi_pocket_disc_tb #(parameter TRACK_IDENTITY = 0);
     localparam SECTOR_BYTES = 2352;
     localparam DISC_SECTORS = 10;
     localparam BUFFER_ADDR = 32'h12000000;
@@ -31,8 +31,15 @@ module cdi_pocket_disc_tb;
     reg target_done = 1;
     reg [2:0] target_error = 0;
     wire [2:0] disc_error;
+    wire identity_valid;
+    wire [255:0] disc_identity;
     reg run = 0, reinsert_playable_disc = 0, sector_tick = 0, seek = 0, stop = 0;
     reg pause_request = 0;
+    reg snapshot_hold = 0, snapshot_write = 0;
+    reg [13:0] snapshot_addr = 0;
+    reg [31:0] snapshot_data_in = 0;
+    wire [31:0] snapshot_data_out;
+    wire snapshot_ready;
     reg media_selection_pending = 0;
     reg [31:0] seek_lba = 0;
     wire mount, mounted, audio_disc, cd_data_valid, delivered;
@@ -40,7 +47,7 @@ module cdi_pocket_disc_tb;
     wire initial_media_ready, startup_disc_playable, playable_disc_loaded;
     wire disc_prefers_ntsc, disc_region_valid;
     wire [15:0] cd_data;
-    cdi_pocket_disc #(.MOUNT_DELAY(0)) dut (.*);
+    cdi_pocket_disc #(.MOUNT_DELAY(0), .TRACK_IDENTITY(TRACK_IDENTITY)) dut (.*);
 
     integer media_version = 0;
     integer requests = 0;
@@ -54,6 +61,8 @@ module cdi_pocket_disc_tb;
     reg [31:0] opened_bin_size = DISC_SECTORS * SECTOR_BYTES;
     reg short_transfer = 0;
     reg host_busy = 0;
+    reg short_identity_transfer = 0, zero_cdip_fixture = 0;
+    integer identity_reads = 0;
     function automatic [31:0] file_word(input integer byte_offset, input integer version);
         file_word = 32'ha7532c9d ^ (byte_offset * 31) ^ (version << 24);
     endfunction
@@ -171,7 +180,7 @@ module cdi_pocket_disc_tb;
         integer offset, length, written, version, packed_sectors, sectors_remaining;
         string text_data;
         reg [31:0] word_data;
-        bit cue_read, pvd_read;
+        bit cue_read, pvd_read, identity_read;
         host_busy = 1;
         offset = target_offset;
         length = target_length;
@@ -180,34 +189,48 @@ module cdi_pocket_disc_tb;
         if (target_slot != 4 && target_slot != expected_media_slot)
             $fatal(1, "Data read used slot %0d instead of %0d", target_slot, expected_media_slot);
         cue_read = target_slot == expected_media_slot && text_data.len() != 0;
+        identity_read = TRACK_IDENTITY && dut.identity_in_flight;
         pvd_read = version >= NATIVE_PVD && offset == PVD_OFFSET && length == 600;
         if (pvd_read)
             pvd_requests = pvd_requests + 1;
-        if (!cue_read)
+        if (identity_read) identity_reads++;
+        if (!cue_read && !identity_read)
             requests = requests + 1;
         if (cue_read && (length % 4 != 0 || offset + length > text_data.len()))
             $fatal(1, "Incorrect CUE read, offset %0d length %0d", offset, length);
-        if (!cue_read && version < 2 && target_slot == expected_media_slot && (offset != 0 || length != HEADER_BYTES))
+        if (!cue_read && !identity_read && version < 2 && target_slot == expected_media_slot && (offset != 0 || length != HEADER_BYTES))
             $fatal(1, "A raw image in the disc slot was read beyond its candidate CDIP header");
-        if (!cue_read && version < 2 && target_slot == 4 && (offset % (4 * SECTOR_BYTES) != 0 ||
+        if (!cue_read && !identity_read && version < 2 && target_slot == 4 && (offset % (4 * SECTOR_BYTES) != 0 ||
             length != (offset < 8 * SECTOR_BYTES ? 4 : 2) * SECTOR_BYTES ||
             offset + length > DISC_SECTORS * SECTOR_BYTES))
             $fatal(1, "Incorrect APF read, offset %0d length %0d", offset, length);
         packed_sectors = version >= NATIVE_PVD ? PVD_SECTORS : DISC_SECTORS;
         sectors_remaining = packed_sectors - (offset - HEADER_BYTES) / PACKED_BYTES;
-        if (!cue_read && !pvd_read && version >= 2 && (offset == 0 ? length != HEADER_BYTES :
+        if (!cue_read && !identity_read && !pvd_read && version >= 2 && (offset == 0 ? length != HEADER_BYTES :
             offset < HEADER_BYTES || (offset - HEADER_BYTES) % (4 * PACKED_BYTES) != 0 ||
             length != (sectors_remaining >= 4 ? 4 : sectors_remaining) * PACKED_BYTES ||
             offset + length > HEADER_BYTES + packed_sectors * PACKED_BYTES))
             $fatal(1, "Incorrect packed APF read, offset %0d length %0d", offset, length);
+        if (identity_read && ((length % 4 != 0) || length < 4 || length > 4096 ||
+            offset + length > (cue_read ? text_data.len() : target_slot == 4 ? int'(opened_bin_size) : PACKED_SIZE)))
+            $fatal(1, "Identity read left its file at offset %0d length %0d", offset, length);
         repeat (10) @(negedge host_clk);
         target_done = 0;
-        written = (short_transfer || (pvd_read && version == SHORT_PVD)) ? length - 4 : length;
+        written = (short_transfer || (pvd_read && version == SHORT_PVD) ||
+                   (identity_read && short_identity_transfer)) ? length - 4 : length;
         short_transfer = 0;
+        if (identity_read) short_identity_transfer = 0;
         for (integer i = 0; i < written; i = i + 4) begin
             if (cue_read) begin
                 for (integer b = 0; b < 4; b = b + 1)
                     word_data[31-b*8 -: 8] = text_data[offset+i+b];
+            end else if (zero_cdip_fixture && version == 2) begin
+                case (offset + i)
+                    0: word_data = 32'h43444931;
+                    4: word_data = DISC_SECTORS;
+                    8: word_data = 15;
+                    default: word_data = 0;
+                endcase
             end else begin
                 word_data = version < 2 ? file_word(offset + i, version) : packed_word(offset + i, version);
             end
@@ -437,6 +460,268 @@ module cdi_pocket_disc_tb;
         $fatal(1, "Timed out");
     end
 
+    task automatic check_identity;
+        // Golden SHA-256 values from the Python format v1 reference.
+        localparam [255:0] CUE_A = 256'h463470889c1a097704e243e7685856612a2ea0b2035ba93574a80af7e032d51b;
+        localparam [255:0] CUE_B = 256'hd99c1f9e6452ffa637cff11787dd354c5d580cfa5fdef1f57ffab3f4a28d2df8;
+        localparam [255:0] CUE_ISO = 256'hf24ba7501398a90670f87676ef8f050b43b608b1aa1e1591f0661b7959bf50cd;
+        localparam [255:0] CDIP = 256'he750eac525c4176cbed643f09dc7d6f1415b84241781a48706680b95098046b7;
+        int reads_before;
+        wait (identity_valid);
+        if (disc_identity != 0) $fatal(1, "Empty tray was not identified");
+
+        filename = "/Assets/cdi/common/Hash.cue";
+        expected_bin_path = "/Assets/cdi/common/Hash.bin";
+        cue_text = "FILE \"Hash.bin\" BINARY\nTRACK 01 CDI/2352\nINDEX 01 00:00:00\n";
+        reload(cue_text.len());
+        if (identity_valid) $fatal(1, "Old identity survived selection of a CUE");
+        check_auto_mount(0);
+        // The hash may already have one pending APF request. A pause must drain it
+        // and prevent background reads until playback resumes.
+        wait (host_busy && dut.identity_in_flight);
+        @(negedge clk);
+        pause_request = 1;
+        wait (pause_quiet);
+        reads_before = identity_reads;
+        repeat (6000) @(negedge host_clk);
+        if (!pause_quiet || host_busy || identity_reads != reads_before)
+            $fatal(1, "Identity reads continued during pause");
+        pause_request = 0;
+        jump(152);
+        wait (dut.current_hit && dut.track_ready);
+        check_frame(2, 0, 80'h41010100000200000202);
+        wait (identity_valid);
+        if (disc_identity !== CUE_A) $fatal(1, "CUE plus BIN identity was %h", disc_identity);
+
+        // Replace a disc with an equal-size image while a digest read is active.
+        reload(cue_text.len());
+        check_auto_mount(0);
+        wait (host_busy && dut.identity_in_flight);
+        media_version = 1;
+        slot_update_id = 6;
+        reload(cue_text.len());
+        if (identity_valid) $fatal(1, "Superseded hash was published during the swap");
+        check_auto_mount(0);
+        wait (identity_valid);
+        if (disc_identity !== CUE_B) $fatal(1, "Same-size replacement identity was %h", disc_identity);
+
+        expected_bin_path = "/Assets/cdi/common/Hash.iso";
+        cue_text = "FILE \"Hash.iso\" BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n";
+        reload(cue_text.len());
+        check_auto_mount(0);
+        wait (identity_valid);
+        if (disc_identity !== CUE_ISO) $fatal(1, "CUE plus ISO identity was %h", disc_identity);
+
+        filename = "/Assets/cdi/common/Hash.cdip";
+        cue_text = "";
+        media_version = 2;
+        zero_cdip_fixture = 1;
+        short_identity_transfer = 1;
+        reads_before = identity_reads;
+        reload(PACKED_SIZE);
+        check_auto_mount(0);
+        wait (identity_reads != reads_before);
+        cache_idle();
+        if (identity_valid || disc_error != 0 || !mounted)
+            $fatal(1, "A failed fingerprint read became valid or changed disc playback status");
+        reload(PACKED_SIZE);
+        check_auto_mount(0);
+        wait (identity_valid);
+        if (disc_identity !== CDIP) $fatal(1, "CDIP identity was %h", disc_identity);
+        reload(0);
+        wait (identity_valid);
+        if (disc_identity != 0 || mounted) $fatal(1, "Eject did not publish the empty tray identity");
+        $display("PASS: full CUE/BIN, CUE/ISO and CDIP SHA-256, playback, pause drain, replacement, short read and eject");
+        $finish;
+    endtask
+
+    localparam SNAPSHOT_CACHE_WORDS = 8192;
+    localparam SNAPSHOT_META_WORDS = 6;
+    localparam SNAPSHOT_WORDS = SNAPSHOT_CACHE_WORDS + SNAPSHOT_META_WORDS;
+
+    task automatic park_reader;
+        wait (dut.identity_ready_core);
+        @(negedge clk);
+        pause_request = 1;
+        wait (pause_quiet);
+        @(negedge clk);
+        snapshot_hold = 1;
+        #1;
+        if (!snapshot_ready) $fatal(1, "A parked reader with a known identity rejected access");
+    endtask
+
+    task automatic release_reader;
+        @(negedge clk);
+        snapshot_hold = 0;
+        pause_request = 0;
+    endtask
+
+    task automatic put_snapshot_word(input [13:0] addr, input [31:0] value);
+        if (!snapshot_ready) $fatal(1, "Reader rejected state write at %h", addr);
+        snapshot_addr = addr;
+        snapshot_data_in = value;
+        snapshot_write = 1;
+        @(negedge clk);
+        snapshot_write = 0;
+        if (!addr[13] && snapshot_ready) $fatal(1, "Cache write did not wait for host acknowledgement");
+        wait (snapshot_ready);
+        @(negedge clk);
+    endtask
+
+    task automatic check_disc_replay(input integer version, input [31:0] media_size);
+        reg [31:0] image[SNAPSHOT_WORDS];
+        reg [255:0] saved_identity;
+        integer requests_before;
+
+        jump(152);
+        cache_idle();
+        check_frame(2, version, sector_payload(2, version));
+        park_reader();
+        saved_identity = disc_identity;
+        for (integer i = 0; i < SNAPSHOT_WORDS; i = i + 1) begin
+            snapshot_addr = 14'(i);
+            @(negedge clk);
+            image[i] = snapshot_data_out;
+        end
+        if (image['h2000][19:0] != {1'b1, 19'd153} ||
+            !image['h2004][17] || !image['h2005][17] || image[0] != file_word(0, version))
+            $fatal(1, "Fixture lacked the next LBA or both valid cache banks");
+        release_reader();
+        check_frame(3, version, sector_payload(3, version));
+        check_frame(4, version, sector_payload(4, version));
+
+        // Reopen the same media and move to its end. Neither its old position nor
+        // its cache tags can supply the saved sectors without the snapshot.
+        reload(media_size);
+        check_auto_mount(0);
+        wait (identity_valid);
+        if (disc_identity !== saved_identity) $fatal(1, "The same media changed identity after reopen");
+        jump(159);
+        cache_idle();
+        check_frame(9, version, sector_payload(9, version));
+        park_reader();
+        for (integer i = 0; i < SNAPSHOT_CACHE_WORDS; i = i + 1)
+            put_snapshot_word(14'(i), ~image[i]);
+        snapshot_addr = 14'h2004;
+        #1;
+        if (snapshot_data_out[17]) $fatal(1, "A changed cache bank retained its valid tag");
+
+        for (integer i = 0; i < SNAPSHOT_WORDS; i = i + 1)
+            put_snapshot_word(14'(i), image[i]);
+        for (integer i = 0; i < SNAPSHOT_WORDS; i = i + 1) begin
+            snapshot_addr = 14'(i);
+            @(negedge clk);
+            if (snapshot_data_out !== image[i])
+                $fatal(1, "Reader state word %h read %h, expected %h", snapshot_addr, snapshot_data_out, image[i]);
+        end
+        requests_before = requests;
+        release_reader();
+        check_frame(3, version, sector_payload(3, version));
+        if (requests != requests_before) $fatal(1, "The saved first sector triggered an APF read");
+        check_frame(4, version, sector_payload(4, version));
+    endtask
+
+    task automatic check_toc_replay(input integer version);
+        reg [31:0] metadata[SNAPSHOT_META_WORDS];
+        jump(32'hffff0000);
+        check_frame(-1, version, toc_payload(0, version));
+        park_reader();
+        for (integer i = 0; i < SNAPSHOT_META_WORDS; i = i + 1) begin
+            snapshot_addr = 14'h2000 + 14'(i);
+            @(negedge clk);
+            metadata[i] = snapshot_data_out;
+        end
+        release_reader();
+        for (integer i = 1; i <= 3; i = i + 1)
+            check_frame(-1, version, toc_payload(i, version));
+
+        jump(32'hffff0000);
+        park_reader();
+        for (integer i = 0; i < SNAPSHOT_META_WORDS; i = i + 1)
+            put_snapshot_word(14'h2000 + 14'(i), metadata[i]);
+        release_reader();
+        for (integer i = 1; i <= 3; i = i + 1)
+            check_frame(-1, version, toc_payload(i, version));
+    endtask
+
+    task automatic check_cue_file_change;
+        park_reader();
+        snapshot_addr = 0;
+        snapshot_data_in = ~file_word(0, 0);
+        snapshot_write = 1;
+        @(negedge clk);
+        snapshot_write = 0;
+        wait (dut.restore_cache_host);
+        @(negedge host_clk);
+        slot_update_id = 4;
+        slot_update_size = DISC_SECTORS * SECTOR_BYTES;
+        slot_update = 1;
+        #1;
+        if (dut.restore_cache_host || !dut.snapshot_cache_pending)
+            $fatal(1, "A CUE data-file change did not block the pending cache write");
+        @(negedge host_clk);
+        slot_update = 0;
+        repeat (7) @(negedge clk);
+        if (snapshot_ready || dut.snapshot_cache_pending || identity_valid)
+            $fatal(1, "A CUE data-file change did not close and drain the snapshot port");
+        release_reader();
+    endtask
+
+    task automatic check_snapshot;
+        reg [255:0] previous_identity;
+        if (!TRACK_IDENTITY) $fatal(1, "MEDIA_SNAPSHOT requires TRACK_IDENTITY");
+        filename = "/Assets/cdi/common/Snapshot.cue";
+        expected_bin_path = "/Assets/cdi/common/Snapshot.bin";
+        cue_text = {"FILE \"Snapshot.bin\" BINARY\nTRACK 01 CDI/2352\nINDEX 01 00:00:00\n",
+                    "TRACK 02 AUDIO\nINDEX 00 00:00:03\nINDEX 01 00:00:04"};
+        reload(cue_text.len());
+        check_auto_mount(0);
+        check_disc_replay(0, cue_text.len());
+        check_toc_replay(0);
+        check_cue_file_change();
+
+        slot_update_id = 6;
+        filename = "/Assets/cdi/common/Snapshot.cdip";
+        cue_text = "";
+        media_version = 2;
+        reload(PACKED_SIZE);
+        check_auto_mount(0);
+        check_disc_replay(2, PACKED_SIZE);
+        check_toc_replay(2);
+
+        park_reader();
+        previous_identity = disc_identity;
+        @(negedge host_clk);
+        media_selection_pending = 1;
+        repeat (7) @(negedge clk);
+        if (snapshot_ready) $fatal(1, "Pending replacement left the snapshot active");
+        // Let the exact same slot reopen with new content. The old state port
+        // session must still be canceled when the new hash is published.
+        pause_request = 0;
+        media_version = 3;
+        reload(PACKED_SIZE);
+        media_selection_pending = 0;
+        check_auto_mount(0);
+        wait (dut.identity_ready_core);
+        if (disc_identity == previous_identity) $fatal(1, "Equal-size replacement reused the old identity");
+        @(negedge clk);
+        pause_request = 1;
+        wait (pause_quiet);
+        @(negedge clk);
+        if (snapshot_ready) $fatal(1, "Old snapshot session accepted a different identity");
+        snapshot_hold = 0;
+        @(negedge clk);
+        snapshot_hold = 1;
+        #1;
+        if (!snapshot_ready) $fatal(1, "New identity did not accept a fresh access session");
+        release_reader();
+        jump(152);
+        cache_idle();
+        check_frame(2, 3, sector_payload(2, 3));
+        $display("PASS: CUE and CDIP reader position, cache, Q CRC and TOC restore; swap cancels the old session");
+        $finish;
+    endtask
+
     initial begin
         bit boot_from_cue, boot_from_cdip, boot_from_iso, boot_from_pvd, boot_playable, boot_mixed;
         bit boot_missing;
@@ -515,6 +800,8 @@ module cdi_pocket_disc_tb;
         if (startup_disc_playable != boot_playable || mounted != boot_playable || mount)
             $fatal(1, "Initial media identification failed before player release");
         run = 1;
+        if ($test$plusargs("MEDIA_IDENTITY")) check_identity();
+        if ($test$plusargs("MEDIA_SNAPSHOT")) check_snapshot();
         if (boot_missing) begin
             if (open_requests != 1 || disc_error != 1)
                 $fatal(1, "Startup CUE did not report its missing file");

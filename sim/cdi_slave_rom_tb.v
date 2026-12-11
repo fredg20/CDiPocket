@@ -17,7 +17,9 @@ module cdi_slave_rom_tb;
     wire [15:0] slot;
     wire [31:0] size;
     reg [12:0] core_addr = 0;
+    reg core_accept = 0;
     wire [7:0] core_data;
+    wire [31:0] rom_crc;
     reg boot_done = 0, setup_done = 0, running = 0;
     integer word_index;
 
@@ -41,11 +43,11 @@ module cdi_slave_rom_tb;
         .dataslot_requestwrite_ok(request_ok),
         .dataslot_allcomplete(complete)
     );
-    cdi_slave_rom dut (
+    cdi_slave_rom #(.TRACK_IDENTITY(1)) dut (
         .clk(clk), .request_write(request), .request_id(slot), .request_size(size),
         .request_ok, .all_complete(complete), .bridge_addr(address), .bridge_wr(wr),
         .bridge_wr_data(write_data), .bridge_rd(rd), .bridge_hit(rom_hit), .bridge_rd_data(rom_data),
-        .core_clk(clk), .core_addr, .core_data, .rom_ready, .rom_error
+        .core_clk(clk), .core_addr, .core_accept, .core_data, .rom_ready, .rom_error, .rom_crc
     );
 
     task write_word(input [31:0] addr, input [31:0] value);
@@ -139,8 +141,19 @@ module cdi_slave_rom_tb;
             if (core_data !== (8'h01 + 8'h22*word_index[7:0]))
                 $fatal(1, "SLAVE bytes out of order at %h: %h", core_addr, core_data);
         end
+        core_addr = 0;
+        @(negedge clk);
+        core_accept = 1;
+        for (word_index = 1; word_index < 8192; word_index = word_index + 1) begin
+            core_addr = word_index[12:0];
+            @(negedge clk);
+        end
+        @(negedge clk);
+        core_accept = 0;
+        if (rom_crc !== 32'hc66339d4)
+            $fatal(1, "CRC of the bytes received by the SLAVE was %h", rom_crc);
 
-        $display("PASS: APF slot commands, error recovery and 8192-byte ROM readback");
+        $display("PASS: APF slot commands, complete SLAVE ROM readback and resident CRC");
         $finish;
     end
 endmodule

@@ -1,4 +1,4 @@
-module cdi_slave_rom (
+module cdi_slave_rom #(parameter TRACK_IDENTITY = 0) (
     input  wire        clk,
     input  wire        request_write,
     input  wire [15:0] request_id,
@@ -13,9 +13,11 @@ module cdi_slave_rom (
     output reg  [31:0] bridge_rd_data,
     input  wire        core_clk,
     input  wire [12:0] core_addr,
+    input  wire        core_accept,
     output wire [7:0]  core_data,
     output reg         rom_ready = 0,
-    output reg         rom_error = 0
+    output reg         rom_error = 0,
+    output wire [31:0] rom_crc
 );
     localparam [15:0] SLOT_ID = 16'd1;
     localparam [31:0] ROM_BASE = 32'h10000000;
@@ -39,6 +41,25 @@ module cdi_slave_rom (
     wire transfer_ok = !rom_error && !invalid_write
                     && (next_word == ROM_WORDS || (write_rom && next_word == ROM_WORDS-1'b1));
 
+    generate if (TRACK_IDENTITY) begin : identity
+        reg [31:0] crc = 32'hffffffff;
+        function [31:0] crc_byte(input [31:0] previous, input [7:0] data);
+            integer index;
+            begin
+                crc_byte = previous;
+                for (index = 7; index >= 0; index = index - 1)
+                    crc_byte = (crc_byte << 1) ^ ((crc_byte[31] ^ data[index]) ? 32'h04c11db7 : 32'd0);
+            end
+        endfunction
+        // Follow the bytes actually written into the SLAVE, after the clock
+        // crossing and byte selection. The first accepted byte starts the CRC.
+        always @(posedge core_clk)
+            if (core_accept) crc <= crc_byte(core_start ? 32'hffffffff : crc, core_data);
+        assign rom_crc = crc;
+    end else begin : without_identity
+        assign rom_crc = 0;
+    end endgenerate
+
     // The APF bridge is configured for big endian. Keep each word in bus order.
     always @(posedge clk) begin
         if (write_rom)
@@ -49,9 +70,11 @@ module cdi_slave_rom (
 
     reg [31:0] core_word;
     reg [1:0] core_lane;
+    reg core_start;
     always @(posedge core_clk) begin
         core_word <= rom[core_addr[12:2]];
         core_lane <= core_addr[1:0];
+        core_start <= core_addr == 0;
     end
     assign core_data = core_word[31 - {core_lane, 3'b000} -: 8];
 

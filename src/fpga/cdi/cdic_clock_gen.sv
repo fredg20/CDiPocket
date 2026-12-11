@@ -1,7 +1,16 @@
-module cdic_clock_gen (
+module cdic_clock_gen #(
+    parameter PHASE_CONTROL = 0
+) (
     input clk,
     input clk_audio,
     input reset,
+
+    input phase_pause,
+    input phase_load,
+    input [43:0] phase_in,
+    output phase_ready,
+    output phase_running,
+    output [43:0] phase_out,
 
     output sector_tick,
     output sample_tick37,
@@ -30,17 +39,64 @@ module cdic_clock_gen (
     localparam bit [8:0] kSample44Period = 150;
     localparam bit [7:0] kMPEG45Period = 147;
 
-    flag_cross_domain cross_reset (
-        .clk_a(clk),
-        .clk_b(clk_audio),
-        .flag_in_clk_a(reset),
-        .flag_out_clk_b(reset_audio)
-    );
-
     bit [17:0] sector75counter;
     bit [ 8:0] sample37800counter;
     bit [ 8:0] sample44100counter;
     bit [ 7:0] mpeg45counter;
+
+    wire hold_audio, load_audio, suppress_ticks;
+    wire [43:0] restored_phase;
+    generate if (PHASE_CONTROL) begin : state_port
+        bit [1:0] pause_sync, load_sync;
+        bit load_request, load_ack, paused_audio;
+        bit [2:0] ack_sync;
+        bit [3:0] paused_sync;
+        bit [43:0] load_data;
+        bit [4:0] reset_stretch;
+        bit [1:0] reset_sync;
+
+        wire load_pending = load_request != ack_sync[2];
+        wire pause_level = phase_pause || load_pending;
+        assign hold_audio = pause_sync[1];
+        assign load_audio = hold_audio && !reset_audio && load_sync[1] != load_ack;
+        assign restored_phase = load_data;
+        wire reset_level = reset || reset_stretch != 0;
+        assign reset_audio = reset_sync[1];
+        assign suppress_ticks = hold_audio || reset_audio;
+        assign phase_ready = phase_pause && paused_sync[3] && !load_pending && !reset_level;
+        assign phase_running = !phase_pause && !paused_sync[3] && !load_pending;
+        // Bundled data. The owner samples phase_out only after phase_ready and
+        // keeps phase_pause asserted during the transfer. The return path is
+        // longer than the tick synchronizers so the last pulse can drain first.
+        assign phase_out = {sector75counter, sample37800counter, sample44100counter, mpeg45counter};
+
+        always_ff @(posedge clk) begin
+            ack_sync <= {ack_sync[1:0], load_ack};
+            paused_sync <= {paused_sync[2:0], paused_audio};
+            // Keep even a one-cycle machine reset visible until the audio clock
+            // has canceled any already accepted phase load.
+            if (reset) reset_stretch <= '1;
+            else if (reset_stretch != 0) reset_stretch <= reset_stretch - 1'b1;
+            if (phase_load && phase_ready) begin
+                load_data <= phase_in;
+                load_request <= !load_request;
+            end
+        end
+
+        always_ff @(posedge clk_audio) begin
+            pause_sync <= {pause_sync[0], pause_level};
+            load_sync <= {load_sync[0], load_request};
+            reset_sync <= {reset_sync[0], reset_level};
+            paused_audio <= hold_audio && !reset_audio;
+            if (load_audio || reset_audio) load_ack <= load_sync[1];
+        end
+    end else begin : free_running
+        assign {hold_audio, load_audio, suppress_ticks, restored_phase, phase_ready, phase_out} = '0;
+        assign phase_running = 1'b1;
+        flag_cross_domain cross_reset (
+            .clk_a(clk), .clk_b(clk_audio), .flag_in_clk_a(reset), .flag_out_clk_b(reset_audio)
+        );
+    end endgenerate
 
     // Simulate 75 sectors per second
     always_ff @(posedge clk_audio) begin
@@ -49,7 +105,9 @@ module cdic_clock_gen (
             sample44100counter <= 0;
             sector75counter <= 0;
             mpeg45counter <= 0;
-        end else begin
+        end else if (load_audio) begin
+            {sector75counter, sample37800counter, sample44100counter, mpeg45counter} <= restored_phase;
+        end else if (!hold_audio) begin
             if (sector75counter == 0) sector75counter <= kSectorPeriod - 1;
             else sector75counter <= sector75counter - 1;
 
@@ -64,10 +122,10 @@ module cdic_clock_gen (
         end
     end
 
-    wire sample_tick37_audio = sample37800counter == 0;
-    wire sample_tick44_audio = sample44100counter == 0;
-    wire sector_tick_audio = sector75counter == 0;
-    wire mpeg_45tick_audio = mpeg45counter == 0;
+    wire sample_tick37_audio = !suppress_ticks && sample37800counter == 0;
+    wire sample_tick44_audio = !suppress_ticks && sample44100counter == 0;
+    wire sector_tick_audio = !suppress_ticks && sector75counter == 0;
+    wire mpeg_45tick_audio = !suppress_ticks && mpeg45counter == 0;
 
     flag_cross_domain cross1 (
         .clk_a(clk_audio),

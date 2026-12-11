@@ -18,12 +18,18 @@ module cdi_pocket_pause_control (
     input  wire        clk,
     input  wire        reset,
     input  wire        pause_allowed,
+    input  wire        restore_commit,
     output wire        pause_clients,
     input  wire        cpu_quiet,
     input  wire        cdic_quiet,
     output wire        pause_media,
     input  wire        media_quiet,
     input  wire        cdic_sector_quiet,
+    output wire        pause_phase,
+    input  wire        phase_ready,
+    input  wire        phase_running,
+    input  wire        snapshot_phase_write,
+    output wire        phase_load,
     output wire        pause_av,
     input  wire        av_quiet,
     input  wire        memory_busy,
@@ -82,15 +88,18 @@ module cdi_pocket_pause_control (
         end
     end
 
-    wire pause_request = lock_core && !cancel_core && !released_core && pause_allowed && !reset;
+    wire pause_request = lock_core && !released_core && !reset &&
+                         (restore_commit || (!cancel_core && pause_allowed));
+    assign phase_load = snapshot_phase_write && snapshot_ready;
     always @(posedge clk) begin
         if (!lock_core) released_core <= 0;
-        else if (!pause_request && !pause_clients) released_core <= 1;
+        else if (!pause_request && !pause_clients && phase_running) released_core <= 1;
     end
 
     cdi_savestate_pause pause_sequence (
         .clk, .reset, .pause_request, .pause_clients, .cpu_quiet, .cdic_quiet,
         .pause_media, .media_quiet, .cdic_sector_quiet, .pause_av, .av_quiet,
+        .pause_phase, .phase_ready, .phase_running,
         .memory_busy, .live_memory_request, .refresh_due,
         .snapshot_owner, .snapshot_ready, .snapshot_refresh
     );

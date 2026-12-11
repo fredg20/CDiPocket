@@ -4,6 +4,9 @@ module clut_rle (
     input clk,
     input enable,
     input reset,
+    input snapshot_write,
+    input [31:0] snapshot_data_in,
+    output [31:0] snapshot_data_out,
     input st,
     pixelstream.sink src,
     pixelstream.source dst,
@@ -13,12 +16,13 @@ module clut_rle (
     // If the upper bit is 0, the second is to be ignored
     wire passthrough = !ft[1];
 
-    enum bit [3:0] {
+    typedef enum bit [3:0] {
         SINGLE,
         RLE_GET_NUMBER,
         RLE_LIMITED,
         RLE_UNTIL_END_OF_LINE
-    } state = SINGLE;
+    } rle_state_t;
+    rle_state_t state = SINGLE;
 
     bit [7:0] rle_counter = 0;
     bit [7:0] stored_pixel = 0;
@@ -30,6 +34,8 @@ module clut_rle (
     always_ff @(posedge clk) if (enable) begin
         if (reset || reset_pixelcounter) pixelcounter <= st ? 360 : 384;
         else if (dst.write && dst.strobe) pixelcounter <= pixelcounter - 1;
+    end else if (snapshot_write) begin
+        pixelcounter <= snapshot_data_in[28:20];
     end
 
     always_comb begin
@@ -110,7 +116,12 @@ module clut_rle (
                 end
             endcase
         end
+    end else if (snapshot_write) begin
+        {rle_counter, stored_pixel} <= snapshot_data_in[19:4];
+        state <= rle_state_t'(snapshot_data_in[3:0]);
     end
+
+    assign snapshot_data_out = {3'd0, pixelcounter, rle_counter, stored_pixel, state};
 endmodule
 
 

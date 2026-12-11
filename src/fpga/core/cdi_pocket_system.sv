@@ -2,7 +2,7 @@
 `include "videotypes.svh"
 
 // Pocket APF connections for the CD-i Mono I.
-module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
+module cdi_pocket_system #(parameter PROBE_ONLY = 0, TRACK_IDENTITY = 0, PHASE_CONTROL = 0, APF_SAVESTATES = 0) (
     input  wire        host_clk,
     input  wire        host_reset_n,
     input  wire [1:0]  region_mode,
@@ -10,6 +10,40 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     input  wire        pause_request,
     output wire        pause_busy,
     output wire        paused,
+    // Phase write uses clk30 and is accepted only during snapshot_access_ready.
+    input  wire        snapshot_phase_write,
+    input  wire [43:0] snapshot_phase_data,
+    output wire [43:0] snapshot_phase,
+    output wire        snapshot_access_ready,
+    input  wire        snapshot_copy_start,
+    input  wire        snapshot_copy_full,
+    input  wire [19:0] snapshot_copy_pages,
+    output wire        snapshot_copy_active,
+    output wire        snapshot_copy_done,
+    output wire        snapshot_copy_error,
+    output wire [31:0] snapshot_copy_cycles,
+    input  wire        apf_save_request,
+    input  wire        apf_load_query,
+    input  wire        apf_load_request,
+    output wire        apf_state_supported,
+    output wire [31:0] apf_state_addr,
+    output wire [31:0] apf_state_bytes,
+    output wire [3:0]  apf_save_result,
+    output wire [3:0]  apf_load_result,
+    output wire        apf_state_selected,
+    output wire [31:0] apf_state_read_data,
+    input  wire        native_snapshot_hold,
+    input  wire        native_snapshot_write,
+    input  wire [2:0]  native_snapshot_block,
+    input  wire [13:0] native_snapshot_addr,
+    input  wire [31:0] native_snapshot_data_in,
+    output wire        native_snapshot_ready,
+    output wire [31:0] native_snapshot_data_out,
+    output wire        state_identity_ready,
+    output wire [1:0]  state_identity_flags,
+    output wire [31:0] state_bios_crc,
+    output wire [31:0] state_slave_crc,
+    output wire [255:0] state_disc_identity,
     output wire        boot_done,
     output wire        setup_done,
     output wire        running,
@@ -170,13 +204,14 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     reg         slave_worm_wr = 0, slave_populated = 0;
     reg [12:0]  slave_worm_adr;
     wire [7:0]  slave_worm_data;
-    cdi_slave_rom slave_rom (
+    wire [31:0] slave_rom_crc;
+    cdi_slave_rom #(.TRACK_IDENTITY(TRACK_IDENTITY)) slave_rom (
         .clk(host_clk), .request_write(asset_write), .request_id(slot_id),
         .request_size(slot_size), .request_ok(slave_ok), .all_complete(slots_complete),
         .bridge_addr(bridge_addr), .bridge_wr(bridge_wr), .bridge_wr_data(bridge_wr_data),
         .bridge_rd(bridge_rd), .bridge_hit(slave_rom_selected), .bridge_rd_data(slave_rom_rd_data),
-        .core_clk(clk30), .core_addr(slave_byte[12:0]), .core_data(slave_worm_data),
-        .rom_ready(slave_rom_ready), .rom_error(slave_error)
+        .core_clk(clk30), .core_addr(slave_byte[12:0]), .core_accept(slave_worm_wr), .core_data(slave_worm_data),
+        .rom_ready(slave_rom_ready), .rom_error(slave_error), .rom_crc(slave_rom_crc)
     );
     synch_3 slave_ready_sync(.i(slave_rom_ready), .o(slave_ready_cdi), .clk(clk30));
     synch_3 slave_error_sync(.i(slave_error), .o(slave_error_cdi), .clk(clk30));
@@ -207,7 +242,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     reg [7:0] refresh_timer = 0;
     wire dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr;
     wire dvc_slot_write = !PROBE_ONLY && asset_write && slot_id == 16'd5;
-    wire dvc_transfer = dvc_slot_write && slot_size != 0;
+    wire dvc_transfer = !APF_SAVESTATES && dvc_slot_write && slot_size != 0;
     reg dvc_requested_host = 0;
     wire dvc_requested_cdi;
     always @(posedge host_clk) begin
@@ -237,7 +272,7 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire reinsert_playable_disc = host_restart && restart_autoplay_cdi && cdi200_play_rom && playable_disc_loaded;
     wire autoplay_startup = startup_disc_playable && autoplay_allowed;
     wire play_direct = roms_ready && autoplay_startup && cdi200_play_rom;
-    wire play_pending;
+    wire play_pending, play_applied;
     reg auto_region_locked = 0;
     reg [7:0] reset_ticks = 0;
     wire auto_region_change = region_mode_cdi == 2 && !auto_region_locked && disc_region_valid &&
@@ -314,10 +349,10 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .clk(clk30), .reset(!pll_locked_cdi), .busy(mem_busy || dvc_mem_selected), .refresh_due(refresh_due),
         .mem_data(mem_out), .mem_valid(mem_valid && !dvc_read_owner), .address(boot_addr), .write_word(boot_din),
         .wr(boot_wr), .rd(boot_rd), .ready(bios_ready), .error(bios_error), .error_code(bios_error_code),
-        .rom_crc(bios_crc), .play_direct, .play_selected(boot_media_seen), .play_pending
+        .rom_crc(bios_crc), .play_direct, .play_selected(boot_media_seen), .play_pending, .play_applied
     );
 
-    generate if (!PROBE_ONLY) begin : optional_dvc
+    generate if (!PROBE_ONLY && !APF_SAVESTATES) begin : optional_dvc
         cdi_bios_loader #(
             .SLOT_ID(16'd5), .BRIDGE_BASE(32'h16000000), .PHYSICAL_BASE(25'h0480000), .ROM_BYTES(131072)
         ) dvc_rom (
@@ -328,23 +363,133 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
             .mem_data(mem_out), .mem_valid(mem_valid && dvc_read_owner),
             .address(dvc_addr), .write_word(dvc_din), .wr(dvc_wr), .rd(dvc_rd),
             .ready(dvc_ready), .error(dvc_error), .error_code(), .rom_crc(),
-            .play_direct(1'b0), .play_selected(1'b0), .play_pending()
+            .play_direct(1'b0), .play_selected(1'b0), .play_pending(), .play_applied()
         );
     end else begin : no_optional_dvc
-        assign {dvc_ok, dvc_ready, dvc_error, dvc_rd, dvc_wr, dvc_addr, dvc_din} = '0;
+        assign {dvc_ready, dvc_error, dvc_rd, dvc_wr, dvc_addr, dvc_din} = '0;
+        assign dvc_ok = APF_SAVESTATES && dvc_slot_write;
     end endgenerate
 
     wire pause_sdram_owner, pause_sdram_refresh;
+    wire image_active, image_hold, image_write, image_phase_write, native_ready;
+    wire [2:0] image_block;
+    wire [13:0] image_addr;
+    wire [31:0] image_data;
+    wire [43:0] image_phase_data;
+    wire selected_hold = image_active ? image_hold : native_snapshot_hold;
+    wire selected_write = image_active ? image_write : native_snapshot_write;
+    wire [2:0] selected_block = image_active ? image_block : native_snapshot_block;
+    wire [13:0] selected_addr = image_active ? image_addr : native_snapshot_addr;
+    wire [31:0] selected_data = image_active ? image_data : native_snapshot_data_in;
+    // Hold the selected port across memory cycles and refresh. Only accept
+    // writes once the pause sequencer and the selected port both grant access.
+    wire native_access = selected_hold && pause_sdram_owner;
+    wire [2:0] native_machine_select = {3{native_access}} &
+        {selected_block == 3'd2, selected_block == 3'd1, selected_block == 3'd0};
+    wire native_disc = selected_block == 3'd3;
+    wire native_peripheral = selected_block == 3'd4;
+    wire native_nvram = selected_block == 3'd5;
+    wire native_store = selected_write && native_ready;
+    wire [31:0] native_read_data;
+    assign native_snapshot_ready = native_ready && !image_active;
+    assign native_snapshot_data_out = image_active ? 32'd0 : native_read_data;
+    wire [31:0] disc_snapshot_data;
+    wire disc_snapshot_ready;
+    wire snapshot_memory_read, snapshot_memory_write;
+    wire [24:0] snapshot_memory_addr;
+    wire [15:0] snapshot_memory_data;
+    wire apf_pause, apf_protect_media, apf_image_start, apf_image_restore, restore_commit;
+    wire apf_memory_read, apf_memory_write;
+    wire [24:0] apf_memory_addr;
+    wire [15:0] apf_memory_data;
+    wire apf_memory_select = apf_memory_read || apf_memory_write;
+    reg apf_memory_owner = 0;
+    always @(posedge clk30) if (!mem_busy) apf_memory_owner <= apf_memory_select;
+    wire cdi_memory_busy = mem_busy && !apf_memory_owner;
+    wire cdi_memory_stall = apf_memory_select || (apf_memory_owner && mem_busy);
+
+    generate if (APF_SAVESTATES) begin : native_apf
+        cdi_savestate_apf transfer (
+            .host_clk, .host_reset_n, .available(state_identity_ready && !pause_request),
+            .pause_busy, .paused, .pause_request(apf_pause), .protect_restore_media(apf_protect_media),
+            .save_request(apf_save_request), .load_query(apf_load_query), .load_request(apf_load_request),
+            .supported(apf_state_supported), .blob_addr(apf_state_addr), .blob_bytes(apf_state_bytes),
+            .save_ack(apf_save_result[0]), .save_busy(apf_save_result[1]),
+            .save_ok(apf_save_result[2]), .save_error(apf_save_result[3]),
+            .load_ack(apf_load_result[0]), .load_busy(apf_load_result[1]),
+            .load_ok(apf_load_result[2]), .load_error(apf_load_result[3]),
+            .bridge_addr, .bridge_wr, .bridge_rd, .bridge_data(bridge_wr_data),
+            .bridge_selected(apf_state_selected), .bridge_read_data(apf_state_read_data),
+            .image_start(apf_image_start), .image_restore(apf_image_restore),
+            .image_done(snapshot_copy_done), .image_error(snapshot_copy_error),
+            .clk(clk30), .reset(!run), .grant(run && !cdi_refresh && !image_active),
+            .memory_busy(mem_busy), .memory_valid(mem_valid && apf_memory_owner), .memory_data(mem_out),
+            .memory_addr(apf_memory_addr), .memory_read(apf_memory_read), .memory_write(apf_memory_write),
+            .memory_write_data(apf_memory_data)
+        );
+    end else begin : no_native_apf
+        assign {apf_pause, apf_protect_media, apf_image_start, apf_image_restore} = '0;
+        assign {apf_state_supported, apf_state_addr, apf_state_bytes, apf_state_selected, apf_state_read_data} = '0;
+        assign apf_save_result = {apf_save_request, 2'd0, apf_save_request};
+        assign apf_load_result = {apf_load_request, 2'd0, apf_load_request};
+        assign {apf_memory_read, apf_memory_write, apf_memory_addr, apf_memory_data} = '0;
+    end endgenerate
+
+    generate if (PHASE_CONTROL && !SDRAM_TEST) begin : snapshot_copy
+        wire start_copy, copy_full, copy_restore, copy_done, copy_error;
+        wire [9:0] first_page, page_count;
+        wire copy_reset = !pll_locked_cdi || !run;
+        wire image_identity_ready;
+        wire [1:0] image_flags;
+        wire [31:0] image_boot0, image_boot1;
+        wire [255:0] image_disc;
+        synch_3 #(323) identity_for_image (.clk(clk30),
+            .i({state_identity_ready, state_identity_flags, state_bios_crc, state_slave_crc, state_disc_identity}),
+            .o({image_identity_ready, image_flags, image_boot0, image_boot1, image_disc}));
+        cdi_savestate_copy_command command (
+            .host_clk, .host_reset_n, .host_start(apf_image_start || (snapshot_copy_start && pause_request && !apf_pause)),
+            .host_full(snapshot_copy_full || apf_image_start), .host_restore(apf_image_restore), .host_pages(snapshot_copy_pages),
+            .host_active(snapshot_copy_active), .host_done(snapshot_copy_done),
+            .host_error(snapshot_copy_error), .host_cycles(snapshot_copy_cycles),
+            .clk(clk30), .reset(copy_reset), .owner(pause_sdram_owner),
+            .copy_start(start_copy), .copy_full, .copy_restore, .copy_first_page(first_page), .copy_page_count(page_count),
+            .copy_done, .copy_error
+        );
+        cdi_savestate_image staged_file (
+            .clk(clk30), .reset(copy_reset), .owner(pause_sdram_owner), .grant(snapshot_access_ready),
+            .start(start_copy), .full_image(copy_full), .restore(copy_restore),
+            .uploaded_bytes(apf_state_bytes),
+            .first_page, .page_count, .active(image_active), .done(copy_done), .error(copy_error), .restore_commit,
+            .identity_ready(image_identity_ready), .machine_flags(image_flags),
+            .boot0_crc(image_boot0), .boot1_crc(image_boot1), .disc_id(image_disc),
+            .phase(snapshot_phase), .phase_write(image_phase_write), .phase_data(image_phase_data),
+            .native_hold(image_hold), .native_write(image_write), .native_block(image_block),
+            .native_addr(image_addr), .native_data_in(image_data), .native_data_out(native_read_data), .native_ready,
+            .memory_busy(mem_busy), .memory_valid(mem_valid), .memory_data(mem_out),
+            .memory_addr(snapshot_memory_addr), .memory_read(snapshot_memory_read), .memory_write(snapshot_memory_write),
+            .memory_write_data(snapshot_memory_data)
+        );
+    end else begin : no_snapshot_copy
+        assign {snapshot_copy_active, snapshot_copy_done, snapshot_copy_error, snapshot_copy_cycles} = '0;
+        assign {snapshot_memory_read, snapshot_memory_write, snapshot_memory_addr, snapshot_memory_data} = '0;
+        assign {image_active, image_hold, image_write, image_block, image_addr, image_data,
+                image_phase_write, image_phase_data, restore_commit} = '0;
+    end endgenerate
 
     cdi_pocket_sdram sdram (
-        .clk(clk30), .reset(!pll_locked_cdi), .addr(SDRAM_TEST ? test_addr : (run ? cdi_addr : (dvc_mem_selected ? dvc_addr : boot_addr))),
-        .din(SDRAM_TEST ? test_din : (run ? cdi_din : (dvc_mem_selected ? dvc_din : boot_din))),
-        .rd(run ? (pause_sdram_owner ? pause_sdram_refresh : cdi_rd) :
+        .clk(clk30), .reset(!pll_locked_cdi),
+        .addr(SDRAM_TEST ? test_addr : apf_memory_select ? apf_memory_addr : run ? (pause_sdram_owner ? snapshot_memory_addr : cdi_addr) :
+              dvc_mem_selected ? dvc_addr : boot_addr),
+        .din(SDRAM_TEST ? test_din : apf_memory_select ? apf_memory_data : run ? (pause_sdram_owner ? snapshot_memory_data : cdi_din) :
+             dvc_mem_selected ? dvc_din : boot_din),
+        .rd(apf_memory_select ? apf_memory_read : run ? (pause_sdram_owner ? pause_sdram_refresh || snapshot_memory_read : cdi_rd) :
                    (SDRAM_TEST ? test_rd : boot_rd || dvc_rd) || refresh_due),
-        .wr(SDRAM_TEST ? test_wr : (run ? (!pause_sdram_owner && cdi_wr) : boot_wr || dvc_wr)),
-        .word_access(run ? cdi_word : 1'b1),
-        .burst(SDRAM_TEST ? test_rd : (run ? (!pause_sdram_owner && cdi_burst) : boot_rd || dvc_rd)),
-        .refresh(run ? (pause_sdram_owner ? pause_sdram_refresh : cdi_refresh) : refresh_due),
+        .wr(SDRAM_TEST ? test_wr : apf_memory_select ? apf_memory_write :
+            run ? (pause_sdram_owner ? snapshot_memory_write : cdi_wr) : boot_wr || dvc_wr),
+        .word_access(!run || pause_sdram_owner || apf_memory_select || cdi_word),
+        .burst(SDRAM_TEST ? test_rd : apf_memory_select ? apf_memory_read :
+               run ? (pause_sdram_owner ? snapshot_memory_read : cdi_burst) : boot_rd || dvc_rd),
+        .refresh(!apf_memory_select && (run ? (pause_sdram_owner ? pause_sdram_refresh : cdi_refresh) : refresh_due)),
         .dout(mem_out), .busy(mem_busy), .burstdata_valid(mem_valid), .initialized(sdram_initialized),
         .dram_a, .dram_ba, .dram_dq, .dram_dqm, .dram_clk, .dram_cke,
         .dram_ras_n, .dram_cas_n, .dram_we_n
@@ -367,23 +512,42 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
     wire [15:0] cd_data;
     wire cd_seek_lba_valid, cd_data_valid, cd_sector_tick, cd_sector_delivered;
     wire cd_stop_sector_delivery, cd_img_mount, cd_audio_disc;
-    cdi_pocket_disc disc (
+    wire disc_identity_ready;
+    cdi_pocket_disc #(.TRACK_IDENTITY(TRACK_IDENTITY), .CDIP_ONLY(APF_SAVESTATES)) disc (
         .host_clk, .host_ready(host_reset_n),
         .slot_request_write(asset_write), .slot_id, .slot_write_ok(disc_slot_ok),
         .slots_complete(pause_busy ? disc_slots_complete : slots_complete),
         .slot_update(disc_update), .slot_update_id(disc_update_id), .slot_update_size(disc_update_size),
-        .media_selection_pending,
+        .media_selection_pending(media_selection_pending && !apf_protect_media),
         .bridge_rd, .bridge_wr, .bridge_addr, .bridge_data(bridge_wr_data),
         .path_selected(disc_path_selected), .path_rd_data(disc_path_rd_data),
         .target_read, .target_getfile, .target_openfile, .target_slot,
         .target_offset, .target_length, .target_done, .target_error, .disc_error,
+        .identity_valid(disc_identity_ready), .disc_identity(state_disc_identity),
         .clk(clk30), .run, .pause_request(pause_media), .pause_quiet(media_quiet),
+        .snapshot_hold(native_access && native_disc), .snapshot_write(native_store), .snapshot_addr(selected_addr),
+        .snapshot_data_in(selected_data), .snapshot_data_out(disc_snapshot_data), .snapshot_ready(disc_snapshot_ready),
         .reinsert_playable_disc, .sector_tick(cd_sector_tick), .seek_lba(cd_seek_lba),
         .seek(cd_seek_lba_valid), .stop(cd_stop_sector_delivery),
         .mount(cd_img_mount), .mounted(cd_img_mounted), .audio_disc(cd_audio_disc), .cd_data, .cd_data_valid,
         .initial_media_ready, .startup_disc_playable, .playable_disc_loaded,
         .disc_prefers_ntsc, .disc_region_valid, .delivered(cd_sector_delivered)
     );
+
+    generate if (TRACK_IDENTITY) begin : state_identification
+        wire roms_identified, applied_region_request;
+        synch_3 applied_region_sync (.clk(host_clk), .i(reset_request_seen), .o(applied_region_request));
+        synch_3 #(67) context_sync (.clk(host_clk),
+            .i({run && slave_populated,
+                play_applied, region_ntsc_boot, bios_crc, slave_rom_crc}),
+            .o({roms_identified, state_identity_flags, state_bios_crc, state_slave_crc}));
+        assign state_identity_ready = host_reset_n && !asset_write && !region_setting_changed &&
+                                      applied_region_request == reset_request_host &&
+                                      (region_mode_boot[1] || state_identity_flags[0] == region_mode_boot[0]) &&
+                                      roms_identified && disc_identity_ready;
+    end else begin : no_state_identification
+        assign {state_identity_ready, state_identity_flags, state_bios_crc, state_slave_crc} = '0;
+    end endgenerate
 
     generate if (SDRAM_TEST) begin : ram_test
         assign cd_seek_lba = 0;
@@ -423,6 +587,9 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         assign {even_field, interlaced, next_scaler_slot} = '0;
         assign {audio_left, audio_right} = 32'd0;
         assign av_paused = 0;
+        assign snapshot_phase = '0;
+        assign snapshot_access_ready = 0;
+        assign {native_ready, native_read_data} = '0;
         assign {pause_busy, paused, pause_media, pause_sdram_owner, pause_sdram_refresh, media_selection_pending} = '0;
         assign {disc_update, disc_update_id, disc_update_size} = {slot_update, slot_update_id, slot_update_size};
         assign {nvram_ready, nvram_idle_cdi} = 2'b11;
@@ -484,31 +651,57 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
                             cdi_buttons[2], cdi_buttons[3]};
     // Convert both APF axes from unsigned (center 0x80) to signed CD-i deltas.
     wire [15:0] analog_joystick = cdi_analog_pad_connected ? (cdi_left_stick ^ 16'h8080) : 16'd0;
-    wire av_step;
+    wire av_step, machine_reset;
+    wire peripheral_snapshot_access = native_access && native_peripheral && !av_step && !machine_reset;
+    wire [8:0] peripheral_snapshot_addr = selected_addr[8:0];
+    wire pointer_selected = peripheral_snapshot_addr[8:2] == 7'h47;
+    wire [31:0] pointer_snapshot_data, machine_peripheral_data, machine_native_data;
+    wire [31:0] peripheral_snapshot_data_out = pointer_selected ? pointer_snapshot_data : machine_peripheral_data;
+    wire access_snapshot_nvram = native_access && native_nvram && nvram_idle_cdi;
+    assign native_ready = native_access && snapshot_access_ready && !machine_reset &&
+        selected_block <= 3'd5 && (!native_disc || disc_snapshot_ready) && (!native_nvram || nvram_idle_cdi);
+    assign native_read_data = !native_access ? 32'd0 :
+        native_disc ? disc_snapshot_data : native_nvram ? {24'd0, nvram_backup_data} :
+        native_peripheral ? peripheral_snapshot_data_out : machine_native_data;
     pointing_device pad (
         .clk(clk30), .enable(av_step), .mister_joystick(joystick), .mister_joystick_analog(analog_joystick),
         .mister_mouse(25'd0), .rts(slave_rts), .overclock(1'b0), .speed_setting(3'd1),
+        .snapshot_write(peripheral_snapshot_access && pointer_selected && native_store),
+        .snapshot_addr(peripheral_snapshot_addr[1:0]), .snapshot_data_in(selected_data),
+        .snapshot_data_out(pointer_snapshot_data),
         .serial_out(pad_tx)
     );
 
-    wire pause_clients, cpu_quiet, cdic_quiet, cdic_sector_quiet, pause_av, machine_reset;
+    wire pause_clients, cpu_quiet, cdic_quiet, cdic_sector_quiet, pause_av;
+    wire pause_phase, phase_ready, phase_running, phase_load;
     cdi_pocket_pause_control pause_control (
-        .host_clk, .host_reset_n, .host_request(pause_request), .host_busy(pause_busy), .host_paused(paused),
+        .host_clk, .host_reset_n, .host_request(pause_request || apf_pause), .host_busy(pause_busy), .host_paused(paused),
         .region_pending(region_setting_changed), .slot_write(slot_request_write),
         .slot_update, .slot_update_id, .slot_update_size, .disc_update, .disc_update_id, .disc_update_size,
         .media_selection_pending,
-        .clk(clk30), .reset(machine_reset), .pause_allowed(!dvc_requested_cdi && !dvc_ready),
+        .clk(clk30), .reset(machine_reset), .pause_allowed(!dvc_requested_cdi && !dvc_ready), .restore_commit,
         .pause_clients, .cpu_quiet, .cdic_quiet, .pause_media, .media_quiet, .cdic_sector_quiet,
+        .pause_phase, .phase_ready(PHASE_CONTROL ? phase_ready : 1'b1), .phase_running,
+        .snapshot_phase_write(image_active ? image_phase_write : snapshot_phase_write), .phase_load,
         .pause_av, .av_quiet(av_paused), .memory_busy(mem_busy), .live_memory_request(cdi_rd || cdi_wr),
-        .refresh_due(cdi_refresh), .snapshot_owner(pause_sdram_owner), .snapshot_ready(),
+        .refresh_due(cdi_refresh), .snapshot_owner(pause_sdram_owner), .snapshot_ready(snapshot_access_ready),
         .snapshot_refresh(pause_sdram_refresh)
     );
 
-    cditop machine (
+    cditop #(.PHASE_CONTROL(PHASE_CONTROL), .DVC_PRESENT(!APF_SAVESTATES)) machine (
         .clk30, .clk_audio, .clk_mpeg, .external_reset(!run), .tvmode_pal(!region_ntsc_boot),
         .machine_reset, .cpu_pause_request(pause_clients), .cpu_pause_quiet(cpu_quiet),
         .cdic_pause_quiet(cdic_quiet), .cdic_sector_quiet,
+        .cdic_phase_pause(pause_phase), .cdic_phase_load(phase_load),
+        .cdic_phase_in(image_active ? image_phase_data : snapshot_phase_data),
+        .cdic_phase_ready(phase_ready), .cdic_phase_running(phase_running), .cdic_phase_out(snapshot_phase),
         .av_pause_request(pause_av), .av_pause_quiet(av_paused), .av_step,
+        .native_snapshot_select(native_machine_select), .native_snapshot_write(native_store), .native_snapshot_addr(selected_addr),
+        .native_snapshot_data_in(selected_data), .native_snapshot_data_out(machine_native_data),
+        .peripheral_snapshot_hold(peripheral_snapshot_access && !pointer_selected),
+        .peripheral_snapshot_write(native_store), .peripheral_snapshot_addr,
+        .peripheral_snapshot_data_in(selected_data),
+        .peripheral_snapshot_data_out(machine_peripheral_data),
         .debug_disable_vcd_clock(1'b0), .debug_activate_vcd_filter(1'b0),
         .debug_uart_fake_space(1'b0), .debug_force_video_plane(2'b0),
         .audio_cd_in_tray(cd_audio_disc), .config_audio_mixing(3'd0),
@@ -516,12 +709,16 @@ module cdi_pocket_system #(parameter PROBE_ONLY = 0) (
         .vga_f1(even_field), .video_interlaced(interlaced), .video_60hz(), .next_scaler_mode(next_scaler_slot),
         .vidout(rgb),
         .sdram_addr(cdi_addr), .sdram_rd(cdi_rd), .sdram_wr(cdi_wr), .sdram_word(cdi_word),
-        .sdram_din(cdi_din), .sdram_dout(mem_out), .sdram_busy(mem_busy),
-        .sdram_burst(cdi_burst), .sdram_refresh(cdi_refresh), .sdram_burstdata_valid(mem_valid),
+        .sdram_din(cdi_din), .sdram_dout(mem_out), .sdram_busy(cdi_memory_busy), .sdram_aux_busy(cdi_memory_stall),
+        .sdram_burst(cdi_burst), .sdram_refresh(cdi_refresh),
+        .sdram_burstdata_valid(mem_valid && !pause_sdram_owner && !apf_memory_owner),
         .ddrif(frame_ddr), .scc68_uart_tx(), .scc68_uart_rx(1'b1),
         .slave_worm_adr, .slave_worm_data, .slave_worm_wr,
-        .nvram_backup_restore_adr(nvram_addr), .nvram_restore_data, .nvram_backup_data,
-        .nvram_restore_write, .nvram_cpu_changed(), .nvram_allow_cpu_access(nvram_idle_cdi),
+        .nvram_backup_restore_adr(access_snapshot_nvram ? selected_addr[12:0] : nvram_addr),
+        .nvram_restore_data(access_snapshot_nvram ? selected_data[7:0] : nvram_restore_data),
+        .nvram_backup_data,
+        .nvram_restore_write(access_snapshot_nvram ? native_store : nvram_restore_write),
+        .nvram_cpu_changed(), .nvram_allow_cpu_access(nvram_idle_cdi),
         .slave_serial_out(slave_tx_unused), .slave_serial_in(pad_tx), .slave_rts, .rc_eye(1'b1),
         .scc68070_bypass_serial_out(aux_tx_unused), .scc68070_bypass_serial_in(aux_rx_unused),
         .scc68070_rts(),

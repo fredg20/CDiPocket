@@ -7,6 +7,10 @@ module display_file_reader (
     input clk,
     input enable,
     input reset,
+    input snapshot_write,
+    input [3:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input st,
     input hsync,
     output bit [21:0] address,
@@ -36,10 +40,11 @@ module display_file_reader (
 
     assign address = vsr;
 
-    enum bit [3:0] {
+    typedef enum bit [3:0] {
         IDLE,
         READ
-    } state = IDLE;
+    } file_state_t;
+    file_state_t state = IDLE;
 
     // Keep enough data queued to clock the RLE decoder through SDRAM arbitration.
     bit [3:0] count;
@@ -97,9 +102,15 @@ module display_file_reader (
                 end
             endcase
         end
+    end else if (snapshot_write && snapshot_addr == 0) begin
+        vsr <= snapshot_data_in[21:0];
+        state <= file_state_t'(snapshot_data_in[25:22]);
+        {burst_index, as} <= snapshot_data_in[29:26];
     end
 
     bit [15:0] mem[16];
+    // Two 16-bit entries per word, lower FIFO address first.
+    wire [3:0] snapshot_pair = (snapshot_addr - 4'd3) << 1;
     bit [3:0] read_index_d;
     bit [3:0] read_index_q;
     bit [3:0] write_index;
@@ -118,6 +129,8 @@ module display_file_reader (
     always_ff @(posedge clk) if (enable) begin
         if (hsync) pixelcounter <= 0;
         else if (out.write && out.strobe) pixelcounter <= pixelcounter + 1;
+    end else if (snapshot_write && snapshot_addr == 1) begin
+        pixelcounter <= snapshot_data_in[22:14];
     end
 
     assign out.write = count != 0 && !reset && !indizes_equal_during_write_q && !line_ended;
@@ -153,6 +166,27 @@ module display_file_reader (
             read_index_q <= read_index_d;
             indizes_equal_during_write_q <= indizes_equal_during_write_d;
         end
+    end else if (snapshot_write) begin
+        case (snapshot_addr)
+            1: {lower_byte, indizes_equal_during_write_q, count, read_index_q, write_index} <= snapshot_data_in[13:0];
+            2: mem_read <= snapshot_data_in[15:0];
+            3, 4, 5, 6, 7, 8, 9, 10: begin
+                mem[snapshot_pair] <= snapshot_data_in[31:16];
+                mem[snapshot_pair + 1'b1] <= snapshot_data_in[15:0];
+            end
+            default: ;
+        endcase
+    end
+
+    always_comb begin
+        case (snapshot_addr)
+            0: snapshot_data_out = {2'd0, burst_index, as, state, vsr};
+            1: snapshot_data_out = {9'd0, pixelcounter, lower_byte, indizes_equal_during_write_q,
+                                    count, read_index_q, write_index};
+            2: snapshot_data_out = {16'd0, mem_read};
+            3, 4, 5, 6, 7, 8, 9, 10: snapshot_data_out = {mem[snapshot_pair], mem[snapshot_pair + 1'b1]};
+            default: snapshot_data_out = 0;
+        endcase
     end
 
     assign out.pixel = lower_byte ? mem_read[7:0] : mem_read[15:8];

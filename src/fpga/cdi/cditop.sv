@@ -2,7 +2,7 @@
 `include "videotypes.svh"
 `include "mpeg/util.svh"
 
-module cditop (
+module cditop #(parameter PHASE_CONTROL = 0, DVC_PRESENT = 1) (
     input clk30,
     input clk_audio,
     input clk_mpeg,
@@ -12,9 +12,25 @@ module cditop (
     output cpu_pause_quiet,
     output cdic_pause_quiet,
     output cdic_sector_quiet,
+    input cdic_phase_pause,
+    input cdic_phase_load,
+    input [43:0] cdic_phase_in,
+    output cdic_phase_ready,
+    output cdic_phase_running,
+    output [43:0] cdic_phase_out,
     input av_pause_request,
     output av_pause_quiet,
     output av_step,
+    input [2:0] native_snapshot_select,
+    input native_snapshot_write,
+    input [13:0] native_snapshot_addr,
+    input [31:0] native_snapshot_data_in,
+    output wire [31:0] native_snapshot_data_out,
+    input peripheral_snapshot_hold,
+    input peripheral_snapshot_write,
+    input [8:0] peripheral_snapshot_addr,
+    input [31:0] peripheral_snapshot_data_in,
+    output logic [31:0] peripheral_snapshot_data_out,
 
     input tvmode_pal,
 
@@ -44,6 +60,7 @@ module cditop (
     output [15:0] sdram_din,
     input  [15:0] sdram_dout,
     input         sdram_busy,
+    input         sdram_aux_busy,
     output        sdram_burst,
     output        sdram_refresh,
     input         sdram_burstdata_valid,
@@ -101,6 +118,15 @@ module cditop (
 );
 
     wire reset;
+    wire [31:0] cpu_snapshot_data, video_snapshot_data, cdic_snapshot_data;
+    assign native_snapshot_data_out = native_snapshot_select[0] ? cpu_snapshot_data :
+                                      native_snapshot_select[1] ? video_snapshot_data : cdic_snapshot_data;
+    wire peripheral_snapshot_access = peripheral_snapshot_hold && !av_step && !reset;
+    wire peripheral_snapshot_store = peripheral_snapshot_access && peripheral_snapshot_write;
+    wire slave_snapshot_selected = peripheral_snapshot_addr < 9'h10c;
+    wire rtc_snapshot_selected = peripheral_snapshot_addr[8:1] == 8'h8c;
+    wire [31:0] slave_snapshot_data, servo_snapshot_data, display_snapshot_data, dac_snapshot_data;
+    wire [31:0] rtc_snapshot_data;
 
     parallel_spi slave_servo_spi ();
 
@@ -226,7 +252,10 @@ module cditop (
         .nvram_cpu_changed(nvram_cpu_changed),
         .nvram_allow_cpu_access(nvram_allow_cpu_access),
 
-        .hps_rtc(hps_rtc)
+        .hps_rtc,
+        .snapshot_rtc_write(peripheral_snapshot_store && rtc_snapshot_selected),
+        .snapshot_rtc_high(peripheral_snapshot_addr[0]), .snapshot_rtc_in(peripheral_snapshot_data_in),
+        .snapshot_rtc_out(rtc_snapshot_data)
     );
     /* verilator tracing_on */
 
@@ -243,6 +272,9 @@ module cditop (
         .reset,
         .pause_request(av_pause_request && config_disable_vmpeg),
         .pause_quiet(av_pause_quiet), .video_step(av_step),
+        .snapshot_hold(native_snapshot_select[1]), .snapshot_write(native_snapshot_write),
+        .snapshot_addr(native_snapshot_addr[8:0]), .snapshot_data_in(native_snapshot_data_in),
+        .snapshot_data_out(video_snapshot_data),
         .cpu_address(addr[23:1]),
         .cpu_din(cdic_dma_ack ? cdic_dout : cpu_data_out),
         .cpu_dout(mcd212_dout),
@@ -271,7 +303,7 @@ module cditop (
         .sdram_wr(sdram_wr),
         .sdram_word(sdram_word),
         .sdram_din(sdram_din),
-        .sdram_dout(sdram_dout),
+        .sdram_dout(sdram_dout), .sdram_aux_busy,
         .sdram_busy(sdram_busy),
         .sdram_burst(sdram_burst),
         .sdram_refresh(sdram_refresh),
@@ -318,10 +350,12 @@ module cditop (
     wire sample_tick44  /*verilator public_flat_rd*/;
     wire mpeg_45tick;
 
-    cdic_clock_gen cdic_clk_gen (
+    cdic_clock_gen #(.PHASE_CONTROL(PHASE_CONTROL)) cdic_clk_gen (
         .clk(clk30),
         .clk_audio(clk_audio),
         .reset,
+        .phase_pause(cdic_phase_pause), .phase_load(cdic_phase_load), .phase_in(cdic_phase_in),
+        .phase_ready(cdic_phase_ready), .phase_running(cdic_phase_running), .phase_out(cdic_phase_out),
         .sector_tick(cd_sector_tick),
         .sample_tick37,
         .sample_tick44,
@@ -335,6 +369,9 @@ module cditop (
         .clk(clk30),
         .reset,
         .av_step,
+        .snapshot_hold(native_snapshot_select[2]), .snapshot_write(native_snapshot_write),
+        .snapshot_addr(native_snapshot_addr), .snapshot_data_in(native_snapshot_data_in),
+        .snapshot_data_out(cdic_snapshot_data),
         .address(addr),
         .din(cdic_dma_ack ? mcd212_dout : cpu_data_out),
         .dout(cdic_dout),
@@ -386,6 +423,11 @@ module cditop (
     linear_volume_s mpeg_dsp_volume;
 
 `ifdef CDI_POCKET_MONO
+    localparam BUILD_DVC = 0;
+`else
+    localparam BUILD_DVC = DVC_PRESENT;
+`endif
+    generate if (!BUILD_DVC) begin : base_video
     assign vmpeg_dout = 0;
     assign vmpeg_bus_ack = 0;
     assign vmpeg_intreq = 0;
@@ -397,7 +439,8 @@ module cditop (
     assign mpeg_audio_left = 0;
     assign mpeg_audio_right = 0;
     assign vidout = mcd212_video_out;
-`else
+    assign {ddrif.acquire, ddrif.addr, ddrif.wdata, ddrif.read, ddrif.write, ddrif.burstcnt, ddrif.byteenable} = '0;
+    end else begin : digital_video
     vmpeg vmpeg_inst (
         .clk(clk30),
         .clk_mpeg,
@@ -439,7 +482,7 @@ module cditop (
     wire force_dvc_video = debug_force_video_plane == 2'b11;
     assign vidout = !config_disable_vmpeg && (mcd212_vsd || force_dvc_video) ?
                     fmv_video_out : mcd212_video_out;
-`endif
+    end endgenerate
 
 `ifndef DISABLE_MAIN_CPU
     wire reset68k;
@@ -471,6 +514,9 @@ module cditop (
         .reset(reset68k),  // External sync reset on emulated system
         .pause_request(cpu_pause_request), .pause_quiet(cpu_pause_quiet),
         .peripheral_step(av_step),
+        .snapshot_hold(native_snapshot_select[0]), .snapshot_write(native_snapshot_write),
+        .snapshot_addr(native_snapshot_addr[6:0]), .snapshot_data_in(native_snapshot_data_in),
+        .snapshot_data_out(cpu_snapshot_data),
         .audio_prefetch_reset(cd_img_mount || config_disable_vmpeg),
         .audio_prefetch_room, .audio_dma_request, .audio_dma_done,
         .write_strobe(write_strobe),
@@ -602,6 +648,9 @@ module cditop (
         .clk30,
         .reset(reset),
         .enable(av_step),
+        .snapshot_hold(peripheral_snapshot_access && slave_snapshot_selected),
+        .snapshot_write(peripheral_snapshot_write), .snapshot_addr(peripheral_snapshot_addr),
+        .snapshot_data_in(peripheral_snapshot_data_in), .snapshot_data_out(slave_snapshot_data),
         .porta_in,
         .porta_out(porta_out),
         .portb_in,
@@ -625,7 +674,8 @@ module cditop (
         .quirk_force_mode_fault(quirk_force_mode_fault)
     );
     /*verilator tracing_on*/
-
+`else
+    assign slave_snapshot_data = '0;
 `endif
     wire signed [15:0] att_audio_left;
     wire signed [15:0] att_audio_right;
@@ -633,6 +683,9 @@ module cditop (
     dual_ad7528_attenuation att (
         .clk(clk30),
         .enable(av_step),
+        .snapshot_write(peripheral_snapshot_store && peripheral_snapshot_addr[8:2] == 7'h45),
+        .snapshot_addr(peripheral_snapshot_addr[1:0]), .snapshot_data_in(peripheral_snapshot_data_in),
+        .snapshot_data_out(dac_snapshot_data),
         .datadac(datadac),
         .csdac2n(csdac2n),
         .csdac1n(csdac1n),
@@ -646,7 +699,9 @@ module cditop (
         .audio_right_out(att_audio_right)
     );
 
-    always_ff @(posedge clk30) if (av_step) begin
+    always_ff @(posedge clk30) if (peripheral_snapshot_store && peripheral_snapshot_addr == 9'h113) begin
+        {audio_left, audio_right} <= peripheral_snapshot_data_in;
+    end else if (av_step) begin
         case (config_audio_mixing)
             0: begin  // Original
                 audio_left  <= att_audio_left;
@@ -679,6 +734,8 @@ module cditop (
     u3090mg u3090mg (
         .clk(clk30),
         .enable(av_step),
+        .snapshot_write(peripheral_snapshot_store && peripheral_snapshot_addr == 9'h111),
+        .snapshot_data_in(peripheral_snapshot_data_in), .snapshot_data_out(display_snapshot_data),
         .sda_in(disdat_from_uc),
         .sda_out(disdat_to_ic),
         .scl(disclk)
@@ -688,6 +745,8 @@ module cditop (
         .clk(clk30),
         .reset(reset),
         .enable(av_step),
+        .snapshot_write(peripheral_snapshot_store && peripheral_snapshot_addr == 9'h110),
+        .snapshot_data_in(peripheral_snapshot_data_in), .snapshot_data_out(servo_snapshot_data),
         .spi(slave_servo_spi),
         .quirk_force_mode_fault(quirk_force_mode_fault),
         .audio_cd_in_tray,
@@ -702,7 +761,10 @@ module cditop (
         slave_irq = (attex_cs_slave && !attex_cs_slave_q);
     end
 
-    always_ff @(posedge clk30) if (av_step || reset) begin
+    wire restore_bus = peripheral_snapshot_store && peripheral_snapshot_addr == 9'h112;
+    always_ff @(posedge clk30) if (restore_bus) begin
+        {attex_cs_slave_q, dtackslaven_q, in2in_q} <= peripheral_snapshot_data_in[4:2];
+    end else if (av_step || reset) begin
         if (reset) begin
             attex_cs_slave_q <= 0;
             dtackslaven_q <= 0;
@@ -719,17 +781,36 @@ module cditop (
     end
 
     // Inspired by a small 74ACT74 SR flip flop which does this in the real machine
-    enum bit [1:0] {
+    typedef enum bit [1:0] {
         IDLE,
         CDIC,
         VMPEG
-    } irq_in4owner;
+    } irq_in4owner_t;
+    irq_in4owner_t irq_in4owner;
+
+    always_comb begin
+        peripheral_snapshot_data_out = 0;
+        if (peripheral_snapshot_access) begin
+            if (slave_snapshot_selected) peripheral_snapshot_data_out = slave_snapshot_data;
+            else case (peripheral_snapshot_addr)
+                9'h110: peripheral_snapshot_data_out = servo_snapshot_data;
+                9'h111: peripheral_snapshot_data_out = display_snapshot_data;
+                9'h112: peripheral_snapshot_data_out = {27'd0, attex_cs_slave_q, dtackslaven_q, in2in_q, irq_in4owner};
+                9'h113: peripheral_snapshot_data_out = {audio_left, audio_right};
+                9'h114, 9'h115, 9'h116, 9'h117: peripheral_snapshot_data_out = dac_snapshot_data;
+                9'h118, 9'h119: peripheral_snapshot_data_out = rtc_snapshot_data;
+                default: ;
+            endcase
+        end
+    end
 
     assign cdic_intack = iack4 && irq_in4owner == CDIC;
     assign vmpeg_intack = iack4 && irq_in4owner == VMPEG;
     assign in4in = ((irq_in4owner == CDIC) && cdic_intreq) ||  ((irq_in4owner == VMPEG) && vmpeg_intreq);
 
-    always_ff @(posedge clk30) if (av_step) begin
+    always_ff @(posedge clk30) if (restore_bus) begin
+        irq_in4owner <= irq_in4owner_t'(peripheral_snapshot_data_in[1:0]);
+    end else if (av_step) begin
         case (irq_in4owner)
             CDIC: begin
                 if (!cdic_intreq) irq_in4owner <= IDLE;

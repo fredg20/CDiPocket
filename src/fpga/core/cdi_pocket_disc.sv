@@ -1,7 +1,8 @@
 // A CUE describes the tracks in one raw BIN or ISO.
 // A CDIP image also carries the Q subchannel and the TOC frames.
 module cdi_pocket_disc #(
-    parameter [5:0] MOUNT_DELAY = 30
+    parameter [5:0] MOUNT_DELAY = 30,
+    parameter TRACK_IDENTITY = 0, parameter CDIP_ONLY = 0
 ) (
     input  wire        host_clk,
     input  wire        host_ready,
@@ -28,11 +29,19 @@ module cdi_pocket_disc #(
     input  wire        target_done,
     input  wire [2:0]  target_error,
     output reg  [2:0]  disc_error = 0,
+    output wire        identity_valid,
+    output wire [255:0] disc_identity,
 
     input  wire        clk,
     input  wire        run,
     input  wire        pause_request,
     output wire        pause_quiet,
+    input  wire        snapshot_hold,
+    input  wire        snapshot_write,
+    input  wire [13:0] snapshot_addr,
+    input  wire [31:0] snapshot_data_in,
+    output wire        snapshot_ready,
+    output reg  [31:0] snapshot_data_out,
     input  wire        reinsert_playable_disc,
     input  wire        sector_tick,
     input  wire [31:0] seek_lba,
@@ -123,8 +132,15 @@ module cdi_pocket_disc #(
     reg [31:0] cache_ram [0:8191];
     reg [12:0] cache_read_addr = 0;
     reg [31:0] cache_word;
+    wire snapshot_ram = snapshot_ready && !snapshot_addr[13];
+    wire snapshot_store = snapshot_ready && snapshot_write;
+    wire snapshot_cache_write = snapshot_ram && snapshot_write;
+    wire snapshot_cache_pending, restore_cache_host;
+    wire [12:0] restore_cache_addr;
+    wire [31:0] restore_cache_data;
+    wire [12:0] player_cache_addr = snapshot_ram ? snapshot_addr[12:0] : cache_read_addr;
     always @(posedge clk)
-        cache_word <= cache_ram[cache_read_addr];
+        cache_word <= cache_ram[player_cache_addr];
 
     reg request = 0;
     reg [16:0] request_group = 0;
@@ -158,7 +174,8 @@ module cdi_pocket_disc #(
     // Read back through the Disc status item in Core Settings.
     localparam [2:0] DISC_OK = 3'd0, DISC_FILE_MISSING = 3'd1, DISC_BAD_CUE = 3'd2,
                      DISC_UNSUPPORTED = 3'd3, DISC_READ_FAILED = 3'd4;
-    typedef enum logic [2:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL, READ_PVD} read_kind_t;
+    typedef enum logic [2:0] {READ_SECTORS, READ_HEADER, READ_CUE, READ_CUE_TAIL, READ_PVD,
+                              READ_IDENTITY} read_kind_t;
     read_kind_t read_kind = READ_SECTORS;
     reg done_cleared = 0;
     reg [11:0] words_received = 0;
@@ -166,6 +183,12 @@ module cdi_pocket_disc #(
     wire buffer_write = bridge_wr && host_state == HOST_BUSY &&
                        bridge_addr == (BUFFER_ADDR | {18'd0, words_received, 2'b00}) &&
                        words_received < transfer_words;
+    wire cache_apf_write = buffer_write && read_kind == READ_SECTORS;
+    wire [12:0] cache_write_addr = cache_apf_write ? {request_group[0], words_received} : restore_cache_addr;
+    wire [31:0] cache_write_data = cache_apf_write ? bridge_data : restore_cache_data;
+    always @(posedge host_clk)
+        if (cache_apf_write || restore_cache_host)
+            cache_ram[cache_write_addr] <= cache_write_data;
     wire preparing;
     synch_3 preparing_sync(.i(preparing_host), .o(preparing), .clk(clk));
     reg inhibit_reads_host = 0;
@@ -239,6 +262,66 @@ module cdi_pocket_disc #(
     wire transfer_ok = target_error == 0 &&
                        (words_received == transfer_words ||
                         (buffer_write && words_received == transfer_words - 1'b1));
+    wire identity_request, identity_read_bin, identity_quiet, identity_pause_host, identity_ready_core;
+    wire [31:0] identity_offset;
+    wire [12:0] identity_length;
+    wire identity_in_flight = read_kind == READ_IDENTITY && (host_state == HOST_START || host_state == HOST_BUSY);
+    wire identity_grant = host_state == HOST_IDLE && host_ready && !media_selection_pending && !new_media &&
+                          !media_queued && request_host == response && !identity_pause_host && identity_request;
+    generate if (TRACK_IDENTITY) begin : media_identity
+        wire digest_valid, consumed_media, mounted_host;
+        wire loading_bin = host_state == HOST_OPEN_WAIT || host_state == HOST_OPEN_SIZE;
+        wire invalidate_identity = !host_ready || new_media || media_selection_pending ||
+                                   (cue_host && !loading_bin && (bin_slot_updated || bin_table_write));
+        synch_3 pause_sync (.clk(host_clk), .i(pause_request), .o(identity_pause_host));
+        synch_3 quiet_sync (.clk, .i(identity_pause_host && !identity_in_flight), .o(identity_quiet));
+        synch_3 consumed_sync (.clk(host_clk), .i(seen_media), .o(consumed_media));
+        synch_3 mounted_sync (.clk(host_clk), .i(mounted), .o(mounted_host));
+        assign identity_valid = digest_valid && !preparing_host && media_changed_host == consumed_media &&
+                                (image_size == 0 || mounted_host);
+        synch_3 snapshot_identity_sync (.clk, .i(identity_valid), .o(identity_ready_core));
+
+        // Keep the cache as a simple dual-port RAM. The restore word and address
+        // remain stable until the APF clock has used its existing write port.
+        reg write_request = 0, write_ack = 0;
+        reg [12:0] write_addr = 0;
+        reg [31:0] write_data = 0;
+        wire request_on_host, ack_on_core;
+        synch_3 restore_request_sync (.clk(host_clk), .i(write_request), .o(request_on_host));
+        synch_3 restore_ack_sync (.clk, .i(write_ack), .o(ack_on_core));
+        assign snapshot_cache_pending = write_request != ack_on_core;
+        wire take_restore_word = request_on_host != write_ack && !cache_apf_write;
+        assign restore_cache_host = take_restore_word && identity_valid && !invalidate_identity;
+        assign restore_cache_addr = write_addr;
+        assign restore_cache_data = write_data;
+        always @(posedge clk) begin
+            if (snapshot_cache_write) begin
+                write_addr <= snapshot_addr[12:0];
+                write_data <= snapshot_data_in;
+                write_request <= !write_request;
+            end
+        end
+        always @(posedge host_clk)
+            if (take_restore_word) write_ack <= request_on_host;
+        cdi_disc_identity digest (
+            .clk(host_clk), .invalidate(invalidate_identity),
+            .start(host_state == HOST_PUBLISH && !media_queued && (image_size == 0 || disc_sectors_host != 0)),
+            .use_cue(!CDIP_ONLY && cue_host), .media_bytes(image_size), .bin_bytes(opened_size),
+            .read_request(identity_request), .read_bin(identity_read_bin),
+            .read_offset(identity_offset), .read_length(identity_length), .read_grant(identity_grant),
+            .read_done(identity_in_flight && host_state == HOST_BUSY && target_done && done_cleared),
+            .read_ok(transfer_ok), .read_word_valid(buffer_write && read_kind == READ_IDENTITY),
+            .read_word_index(words_received[9:0]), .read_word(bridge_data),
+            .identity_valid(digest_valid), .identity(disc_identity)
+        );
+    end else begin : without_media_identity
+        assign {identity_valid, disc_identity, identity_request, identity_read_bin,
+                identity_offset, identity_length, identity_pause_host} = '0;
+        assign identity_quiet = 1;
+        assign identity_ready_core = 0;
+        assign {snapshot_cache_pending, restore_cache_host, restore_cache_addr, restore_cache_data} = '0;
+    end endgenerate
+
     always @(posedge host_clk) begin
         if (buffer_write) begin
             if (read_kind == READ_HEADER) begin
@@ -250,8 +333,6 @@ module cdi_pocket_disc #(
                     3: packed_audio_flag <= bridge_data;
                     default: ;
                 endcase
-            end else if (read_kind == READ_SECTORS) begin
-                cache_ram[{request_group[0], words_received}] <= bridge_data;
             end else if (read_kind == READ_PVD) begin
                 case (words_received)
                     3: pvd_form1 <= bridge_data[7:0] == 8'd2;
@@ -319,6 +400,13 @@ module cdi_pocket_disc #(
                     words_received <= 0;
                     read_kind <= READ_SECTORS;
                     host_state <= HOST_START;
+                end else if (identity_grant) begin
+                    target_slot <= identity_read_bin ? CUE_BIN_SLOT : selected_slot;
+                    target_offset <= identity_offset;
+                    target_length <= {19'd0, identity_length};
+                    words_received <= 0;
+                    read_kind <= READ_IDENTITY;
+                    host_state <= HOST_START;
                 end
             end
             HOST_GETFILE_START: begin
@@ -345,7 +433,7 @@ module cdi_pocket_disc #(
                 ntsc_host <= path_ntsc;
                 if (media_queued || new_media)
                     host_state <= HOST_IDLE;
-                else if (!path_is_cue)
+                else if (CDIP_ONLY || !path_is_cue)
                     host_state <= HOST_CDIP_HEADER;
                 else if (image_size < 4 || image_size > MAX_CUE_BYTES) begin
                     disc_error <= image_size < 4 ? DISC_BAD_CUE : DISC_UNSUPPORTED;
@@ -409,12 +497,12 @@ module cdi_pocket_disc #(
                     done_cleared <= 1;
                 if (target_done && done_cleared) begin
                     host_state <= HOST_IDLE;
-                    if (!media_queued && !new_media && !media_selection_pending && !transfer_ok)
+                    if (read_kind != READ_IDENTITY && !media_queued && !new_media && !media_selection_pending && !transfer_ok)
                         disc_error <= DISC_READ_FAILED;
                     if (read_kind == READ_SECTORS) begin
                         response_ok <= transfer_ok && !media_queued && !new_media && !media_selection_pending;
                         response <= request_host;
-                    end else if (!media_queued && !new_media) begin
+                    end else if (read_kind != READ_IDENTITY && !media_queued && !new_media) begin
                         host_state <= HOST_PUBLISH;
                         if (read_kind == READ_HEADER) begin
                             if (transfer_ok && valid_header) begin
@@ -551,7 +639,7 @@ module cdi_pocket_disc #(
     wire [18:0] scanned_start = cue_track[75:57];
     wire [18:0] scanned_index1 = cue_track[56:38];
     wire [18:0] disc_sector = position - FIRST_LBA;
-    wire cue_disc = cue_tracks != 0;
+    wire cue_disc = !CDIP_ONLY && cue_tracks != 0;
     reg track_synthetic_gap, track_before_index1;
     reg [18:0] track_file_sector, track_relative_time;
     wire synthetic_gap = cue_disc && track_synthetic_gap;
@@ -567,7 +655,8 @@ module cdi_pocket_disc #(
     wire starting_with_playable_disc = !initial_media_ready && published_playable;
     assign disc_region_valid = disc_sectors != 0 && !preparing && !media_pending;
     assign playable_disc_loaded = disc_playable && disc_region_valid;
-    reg streaming = 0, frame_toc = 0, frame_packed = 0, frame_silence = 0;
+    reg streaming = 0, frame_toc = 0, selected_frame_packed = 0, frame_silence = 0;
+    wire frame_packed = CDIP_ONLY || selected_frame_packed;
     reg [10:0] frame_word = 0;
     reg [5:0] word_clock = 0;
     reg [8:0] toc_frame = 0;
@@ -577,8 +666,38 @@ module cdi_pocket_disc #(
                          !media_pending && !preparing && (mounted || disc_sectors == 0) && !mount &&
                          !seek && !stop && (!cue_disc || !reading || track_ready) &&
                          !streaming && !cd_data_valid && !delivered &&
-                         !filling && request == response_core;
-    wire start_frame = !pause_request && !inhibit_reads && sector_tick && !streaming && reading && !seek && !stop &&
+                         !filling && request == response_core && identity_quiet;
+
+    // The caller compares the disc hash in the file with the current identity
+    // before importing. A change during an access session invalidates that
+    // session, even when the replacement has the same size and format.
+    reg snapshot_canceled = 0;
+    wire snapshot_media_stable = run && identity_ready_core && !inhibit_reads && !media_pending && !preparing;
+    assign snapshot_ready = snapshot_hold && pause_quiet && snapshot_media_stable && !snapshot_canceled &&
+                            !snapshot_cache_pending;
+    always @(posedge clk) begin
+        if (!snapshot_hold) snapshot_canceled <= 0;
+        else if (!snapshot_media_stable) snapshot_canceled <= 1;
+    end
+
+    always @* begin
+        snapshot_data_out = 0;
+        if (snapshot_ram) snapshot_data_out = cache_word;
+        else if (snapshot_ready) begin
+            case (snapshot_addr)
+                14'h2000: snapshot_data_out = {10'd0, retry_wait, toc, reading, position};
+                14'h2001: snapshot_data_out = {14'd0, cue_toc_repeat, cue_toc_point, toc_frame};
+                14'h2002: snapshot_data_out = {4'd0, track_scan_index, track_before_index1,
+                                               track_synthetic_gap, track_file_sector};
+                14'h2003: snapshot_data_out = {13'd0, track_relative_time};
+                14'h2004: snapshot_data_out = {14'd0, cache_valid[0], cache_group[0]};
+                14'h2005: snapshot_data_out = {14'd0, cache_valid[1], cache_group[1]};
+                default: ;
+            endcase
+        end
+    end
+    wire start_frame = !pause_request && !inhibit_reads && !snapshot_cache_pending &&
+                       sector_tick && !streaming && reading && !seek && !stop &&
                        !media_pending && !preparing && mounted && (!cue_disc || track_ready) &&
                        (toc || (in_track && (synthetic_gap || current_hit)));
 
@@ -600,6 +719,13 @@ module cdi_pocket_disc #(
         if (!run || media_pending || preparing || seek || start_frame) begin
             track_state <= SCAN_WAIT;
             track_scan_index <= 0;
+        end else if (snapshot_store && snapshot_addr == 14'h2000) begin
+            // A reading CUE is always at TRACK_READY after the sector drains.
+            track_state <= cue_disc && snapshot_data_in[19] ? TRACK_READY : SCAN_WAIT;
+        end else if (snapshot_store && snapshot_addr == 14'h2002) begin
+            {track_scan_index, track_before_index1, track_synthetic_gap, track_file_sector} <= snapshot_data_in[27:0];
+        end else if (snapshot_store && snapshot_addr == 14'h2003) begin
+            track_relative_time <= snapshot_data_in[18:0];
         end else if (cue_disc && reading) begin
             case (track_state)
                 SCAN_WAIT: track_state <= SCAN_COMPARE;
@@ -707,7 +833,15 @@ module cdi_pocket_disc #(
         if (media_pending || preparing) begin
             cache_valid <= 0;
             discard_fill <= filling && response_core != request;
-        end else if (!pause_request && !inhibit_reads && run && mounted && reading && !toc && in_track &&
+        end else if (snapshot_cache_write) begin
+            // Publish each saved tag only after its bank has been loaded.
+            cache_valid[snapshot_addr[12]] <= 0;
+        end else if (snapshot_store && snapshot_addr == 14'h2004) begin
+            {cache_valid[0], cache_group[0]} <= snapshot_data_in[17:0];
+        end else if (snapshot_store && snapshot_addr == 14'h2005) begin
+            {cache_valid[1], cache_group[1]} <= snapshot_data_in[17:0];
+        end else if (!pause_request && !inhibit_reads && !snapshot_cache_pending &&
+                     run && mounted && reading && !toc && in_track &&
                      (!cue_disc || (track_ready && !synthetic_gap)) &&
                      !filling && !retry_wait && !wanted_hit &&
                      {wanted_group, 2'b00} < file_sectors &&
@@ -729,6 +863,10 @@ module cdi_pocket_disc #(
             toc_frame <= 0;
             cue_toc_point <= 0;
             cue_toc_repeat <= 0;
+        end else if (snapshot_store && snapshot_addr == 14'h2000) begin
+            {retry_wait, toc, reading, position} <= snapshot_data_in[21:0];
+        end else if (snapshot_store && snapshot_addr == 14'h2001) begin
+            {cue_toc_repeat, cue_toc_point, toc_frame} <= snapshot_data_in[17:0];
         end else if (start_frame) begin
             if (toc) begin
                 toc_frame <= toc_frame == toc_frames - 1'b1 ? 9'd0 : toc_frame + 1'b1;
@@ -887,7 +1025,7 @@ module cdi_pocket_disc #(
         end else if (start_frame) begin
             streaming <= 1;
             frame_toc <= toc;
-            frame_packed <= !cue_disc;
+            selected_frame_packed <= !cue_disc;
             frame_silence <= !toc && synthetic_gap;
             frame_word <= 0;
             word_clock <= 0;

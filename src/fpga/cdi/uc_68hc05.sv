@@ -10,6 +10,11 @@ module uc68hc05 (
     input clk30,
     input reset,
     input enable,
+    input snapshot_hold,
+    input snapshot_write,
+    input [8:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input [7:0] porta_in,
     output bit [7:0] porta_out,
     input [7:0] portb_in,
@@ -36,7 +41,13 @@ module uc68hc05 (
 );
 
     bit [7:0] datain;
-    bit [7:0] memory_readout = 0;
+    bit [7:0] memory_q = 0, saved_readout = 0;
+    bit readout_held = 0;
+    wire [7:0] memory_readout = readout_held ? saved_readout : memory_q;
+    wire snapshot_access = snapshot_hold && !enable && !reset && !worm_wr;
+    wire snapshot_store = snapshot_access && snapshot_write;
+    wire snapshot_ram = snapshot_access && !snapshot_addr[8];
+    wire [31:0] cpu_snapshot_data;
 
     wire [15:0] addr;
     bit [15:0] lastaddr;
@@ -166,16 +177,20 @@ module uc68hc05 (
 
     bit clken = 0;
 
-    always_ff @(posedge clk30) if (enable || reset) begin
-        if (reset) begin
+    always_ff @(posedge clk30) begin
+        if (snapshot_store && snapshot_addr == 9'h104) begin
+            {reset_after_memory_init, memory_reset_addr, clken} <= snapshot_data_in[10:0];
+        end else if (reset) begin
             reset_after_memory_init <= 1;
             memory_reset_addr <= 0;
             clken <= 0;
-        end else if (memory_reset_addr < 9'h0100) begin
-            memory_reset_addr <= memory_reset_addr + 1;
-        end else begin
-            reset_after_memory_init <= 0;
-            clken <= !clken;
+        end else if (enable) begin
+            if (memory_reset_addr < 9'h0100) begin
+                memory_reset_addr <= memory_reset_addr + 1;
+            end else begin
+                reset_after_memory_init <= 0;
+                clken <= !clken;
+            end
         end
     end
 
@@ -190,17 +205,56 @@ module uc68hc05 (
             memory_addr = {4'b0, memory_reset_addr};
         end
 
-        if (worm_wr) begin
+        if (snapshot_ram) begin
+            memory_in   = snapshot_data_in[7:0];
+            memory_wr   = snapshot_write;
+            memory_addr = {5'd0, snapshot_addr[7:0]};
+        end else if (worm_wr) begin
             memory_in   = worm_data;
             memory_wr   = 1;
             memory_addr = worm_adr;
         end
     end
 
-    // Keep the synchronous read latch and RAM write at the same CPU phase.
-    always_ff @(posedge clk30) if (enable || reset || worm_wr) begin
+    // Use the same RAM port in both modes. Keep the CPU's last read until its
+    // first real read after resume, even if the first bus cycle is a write.
+    always_ff @(posedge clk30) if (enable || reset || worm_wr || snapshot_ram) begin
         if (memory_wr) memory[memory_addr] <= memory_in;
-        else memory_readout <= memory[memory_addr];
+        else memory_q <= memory[memory_addr];
+    end
+
+    always_ff @(posedge clk30) begin
+        if (reset || ((enable || worm_wr) && !memory_wr)) begin
+            readout_held <= 0;
+        end else if (snapshot_store && snapshot_addr == 9'h104) begin
+            saved_readout <= snapshot_data_in[18:11];
+            readout_held <= 1;
+        end else if (snapshot_ram && !readout_held) begin
+            saved_readout <= memory_q;
+            readout_held <= 1;
+        end
+    end
+
+    always_comb begin
+        snapshot_data_out = 0;
+        if (snapshot_ram) snapshot_data_out = {24'd0, memory_q};
+        else if (snapshot_access) begin
+            case (snapshot_addr)
+                9'h100, 9'h101, 9'h102, 9'h103: snapshot_data_out = cpu_snapshot_data;
+                9'h104: snapshot_data_out = {13'd0, memory_readout, reset_after_memory_init, memory_reset_addr, clken};
+                9'h105: snapshot_data_out = {porta_out, portb_out, portc_out, ddrc};
+                9'h106: snapshot_data_out = {9'd0, ddra, ddrb, tcap_q, timerirq, free_running_counter_shadowcnt};
+                9'h107: snapshot_data_out = {free_running_counter, latched_counter, timer_control_register};
+                9'h108: snapshot_data_out = {output_capture, input_capture};
+                9'h109: snapshot_data_out = {timer_status_register, serial_periph_control_register,
+                                           serial_peripheral_status_register, serial_periph_miso_data};
+                9'h10a: snapshot_data_out = {7'd0, spi.write, spi.mosi,
+                                           serial_communications_status_register, serial_communications_control2_register};
+                9'h10b: snapshot_data_out = {8'd0, serial_communications_control1_register,
+                                           serial_communications_baud_rate_register, serial_com_receive_data};
+                default: ;
+            endcase
+        end
     end
 
     always_comb begin
@@ -299,6 +353,8 @@ module uc68hc05 (
         .extirq(irq),
         .timerirq(!timerirq),
         .sciirq(!sciirq),
+        .snapshot_write(snapshot_store && snapshot_addr[8:2] == 7'h40),
+        .snapshot_addr(snapshot_addr[1:0]), .snapshot_data_in(snapshot_data_in), .snapshot_data_out(cpu_snapshot_data),
         .datain(datain),
         .addr(addr),
         .wr(wrn),
@@ -308,8 +364,24 @@ module uc68hc05 (
     /*verilator tracing_on*/
 
 
-    always_ff @(posedge clk30) if (enable || reset) begin
-        if (reset) begin
+    always_ff @(posedge clk30) if (enable || reset || snapshot_store) begin
+        if (snapshot_store) begin
+            case (snapshot_addr)
+                // PORTC and DDRC change together so restoring them cannot
+                // create a pulse on the machine's reset pin.
+                9'h105: {porta_out, portb_out, portc_out, ddrc} <= snapshot_data_in;
+                9'h106: {ddra, ddrb, tcap_q, timerirq, free_running_counter_shadowcnt} <= snapshot_data_in[22:0];
+                9'h107: {free_running_counter, latched_counter, timer_control_register} <= snapshot_data_in;
+                9'h108: {output_capture, input_capture} <= snapshot_data_in;
+                9'h109: {timer_status_register, serial_periph_control_register, serial_peripheral_status_register,
+                         serial_periph_miso_data} <= snapshot_data_in;
+                9'h10a: {spi.write, spi.mosi, serial_communications_status_register,
+                         serial_communications_control2_register} <= snapshot_data_in[24:0];
+                9'h10b: {serial_communications_control1_register, serial_communications_baud_rate_register,
+                         serial_com_receive_data} <= snapshot_data_in[23:0];
+                default: ;
+            endcase
+        end else if (reset) begin
             lastaddr <= 0;
             free_running_counter <= 0;
             timer_status_register <= 0;

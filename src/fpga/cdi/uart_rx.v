@@ -11,16 +11,21 @@ module uart_rx #(
     output reg [7:0] rx_data,        //received serial data
     output reg       rx_data_valid,  //received serial data is valid
     input            rx_data_ready,  //data receiver module ready
-    input            rx_pin          //serial data input
+    input            rx_pin,         //serial data input
+    input            snapshot_write_low,
+    input            snapshot_write_high,
+    input      [31:0] snapshot_data_in,
+    output     [31:0] snapshot_data_low,
+    output     [8:0] snapshot_data_high
 );
     //calculates the clock cycle for baud rate 
     localparam CYCLE = CLK_FRE * 1000000 / BAUD_RATE;
     //state machine code
-    localparam S_IDLE = 1;
-    localparam S_START = 2;  //start bit
-    localparam S_REC_BYTE = 3;  //data bits
-    localparam S_STOP = 4;  //stop bit
-    localparam S_DATA = 5;
+    localparam [2:0] S_IDLE = 3'd1;
+    localparam [2:0] S_START = 3'd2;  //start bit
+    localparam [2:0] S_REC_BYTE = 3'd3;  //data bits
+    localparam [2:0] S_STOP = 3'd4;  //stop bit
+    localparam [2:0] S_DATA = 3'd5;
 
     reg  [ 2:0] state;
     reg  [ 2:0] next_state;
@@ -32,6 +37,8 @@ module uart_rx #(
     reg  [ 2:0] bit_cnt;  //bit counter
 
     assign rx_negedge = rx_d1 && ~rx_d0;
+    assign snapshot_data_low = {rx_d1, rx_d0, rx_bits, bit_cnt, cycle_cnt, state};
+    assign snapshot_data_high = {rx_data_valid, rx_data};
 
     always @(posedge clk or negedge rst_n) begin
         if (rst_n == 1'b0) begin
@@ -40,13 +47,14 @@ module uart_rx #(
         end else if (enable) begin
             rx_d0 <= rx_pin;
             rx_d1 <= rx_d0;
-        end
+        end else if (snapshot_write_low) {rx_d1, rx_d0} <= snapshot_data_in[31:30];
     end
 
 
     always @(posedge clk or negedge rst_n) begin
         if (rst_n == 1'b0) state <= S_IDLE;
         else if (enable) state <= next_state;
+        else if (snapshot_write_low) state <= snapshot_data_in[2:0];
     end
 
     always @(*) begin
@@ -79,12 +87,13 @@ module uart_rx #(
         else if (enable) begin
             if (state == S_STOP && next_state != state) rx_data_valid <= 1'b1;
             else if (state == S_DATA && rx_data_ready) rx_data_valid <= 1'b0;
-        end
+        end else if (snapshot_write_high) rx_data_valid <= snapshot_data_in[8];
     end
 
     always @(posedge clk or negedge rst_n) begin
         if (rst_n == 1'b0) rx_data <= 8'd0;
         else if (enable && state == S_STOP && next_state != state) rx_data <= rx_bits;
+        else if (!enable && snapshot_write_high) rx_data <= snapshot_data_in[7:0];
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -93,7 +102,7 @@ module uart_rx #(
         end else if (enable) begin
             if (state != S_REC_BYTE) bit_cnt <= 3'd0;
             else if (cycle_cnt == CYCLE - 1) bit_cnt <= bit_cnt + 3'd1;
-        end
+        end else if (snapshot_write_low) bit_cnt <= snapshot_data_in[21:19];
     end
 
 
@@ -103,11 +112,12 @@ module uart_rx #(
             if ((state == S_REC_BYTE && cycle_cnt == CYCLE - 1) || next_state != state)
                 cycle_cnt <= 16'd0;
             else cycle_cnt <= cycle_cnt + 16'd1;
-        end
+        end else if (snapshot_write_low) cycle_cnt <= snapshot_data_in[18:3];
     end
     //receive serial data bit data
     always @(posedge clk or negedge rst_n) begin
         if (rst_n == 1'b0) rx_bits <= 8'd0;
         else if (enable && state == S_REC_BYTE && cycle_cnt == CYCLE / 2 - 1) rx_bits[bit_cnt] <= rx_pin;
+        else if (!enable && snapshot_write_low) rx_bits <= snapshot_data_in[29:22];
     end
 endmodule

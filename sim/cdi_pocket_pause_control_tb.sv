@@ -2,9 +2,10 @@
 
 module cdi_pocket_pause_control_tb;
     localparam [31:0] APF = 32'hf8000000;
-    bit host_clk, clk;
+    bit host_clk, clk, clk_audio;
     always #7 host_clk = !host_clk;
     always #17 clk = !clk;
+    always #73 clk_audio = !clk_audio;
 
     bit host_wr, host_rd, host_request, region_pending;
     bit [31:0] host_address, host_data;
@@ -30,15 +31,43 @@ module cdi_pocket_pause_control_tb;
     wire disc_update, media_selection_pending;
     wire [15:0] disc_update_id;
     wire [31:0] disc_update_size;
+    bit sector_quiet = 1, snapshot_phase_write, restore_commit;
+    bit [43:0] phase_in;
+    wire pause_phase, phase_ready, phase_running, phase_load;
+    wire [43:0] phase_out;
+    wire [3:0] ticks;
+    int source_ticks, drained_ticks;
+    bit first_tick_expected;
+    cdic_clock_gen #(.PHASE_CONTROL(1)) clock_gen (
+        .clk, .clk_audio, .reset(!reset_n), .phase_pause(pause_phase), .phase_load,
+        .phase_in, .phase_out, .phase_ready, .phase_running,
+        .sector_tick(ticks[3]), .sample_tick37(ticks[2]), .sample_tick44(ticks[1]), .mpeg_45tick(ticks[0])
+    );
     cdi_pocket_pause_control dut (
         .host_clk, .host_reset_n, .host_request, .host_busy, .host_paused, .region_pending, .slot_write,
         .slot_update, .slot_update_id, .slot_update_size, .disc_update, .disc_update_id, .disc_update_size,
         .media_selection_pending,
-        .clk, .reset(!reset_n), .pause_allowed, .pause_clients, .cpu_quiet(pause_clients && !hold_cpu),
-        .cdic_quiet(1'b1), .pause_media, .media_quiet(pause_media), .cdic_sector_quiet(1'b1),
+        .clk, .reset(!reset_n), .pause_allowed, .restore_commit, .pause_clients, .cpu_quiet(pause_clients && !hold_cpu),
+        .cdic_quiet(1'b1), .pause_media, .media_quiet(pause_media), .cdic_sector_quiet(sector_quiet),
+        .pause_phase, .phase_ready, .phase_running, .snapshot_phase_write, .phase_load,
         .pause_av, .av_quiet, .memory_busy, .live_memory_request(1'b0), .refresh_due,
         .snapshot_owner, .snapshot_ready, .snapshot_refresh
     );
+
+    always @(posedge clk) if (reset_n) begin
+        if (pause_av && !phase_ready && !snapshot_owner)
+            $fatal(1, "Renderer was asked to park before the last tick drained");
+        if (|ticks) begin
+            source_ticks++;
+            if (pause_phase) drained_ticks++;
+            if (av_quiet) $fatal(1, "Tick arrived while its audio consumer was parked");
+            if (first_tick_expected && !pause_phase) begin
+                if (pause_media || pause_clients || ticks != 4'b1111)
+                    $fatal(1, "First restored tick lost a consumer or cadence");
+                first_tick_expected <= 0;
+            end
+        end
+    end
 
     int update_count, region_applied;
     logic [47:0] last_update;
@@ -99,6 +128,44 @@ module cdi_pocket_pause_control_tb;
         if (update_count != 1 || last_update != {16'd2, 32'd4096})
             $fatal(1, "Normal disc update was modified (%0d updates, last %h)", update_count, last_update);
 
+        // A pending sector publication must see the running clocks. Line up the
+        // end of the sector drain with a tick still in flight across the clocks.
+        @(negedge clk);
+        snapshot_phase_write = 1;
+        @(negedge clk);
+        if (phase_load) $fatal(1, "Phase write escaped outside capture");
+        snapshot_phase_write = 0;
+        sector_quiet = 0;
+        host_request = 1;
+        wait (pause_media);
+        wait (phase_out[7:0] == 1);
+        @(negedge clk);
+        if (pause_phase || pause_av) $fatal(1, "Clocks held before CDIC finished publishing the sector");
+        sector_quiet = 1;
+        wait (pause_av);
+        @(negedge clk);
+        if (drained_ticks == 0) $fatal(1, "Test missed the tick in flight during pause acquisition");
+        av_quiet = 1;
+        wait (host_paused && snapshot_ready);
+
+        // Restore a phase that owes all four ticks, then release during the
+        // write handshake. Cancellation waits for the write and raster return.
+        @(negedge clk);
+        phase_in = '0;
+        snapshot_phase_write = 1;
+        @(negedge clk);
+        snapshot_phase_write = 0;
+        host_request = 0;
+        if (phase_ready || snapshot_ready) $fatal(1, "Phase write had no in-flight interval");
+        wait (phase_ready);
+        if (phase_out != 0) $fatal(1, "Phase did not arrive in the audio clock domain");
+        wait (!pause_av);
+        repeat (12) @(negedge clk);
+        if (!pause_media || !pause_phase || !host_busy) $fatal(1, "Released the source before raster alignment");
+        first_tick_expected = 1;
+        av_quiet = 0;
+        wait (!first_tick_expected && !host_busy);
+
         acquire();
         update_slot(4, 9408);
         if (!host_paused || update_count != 2 || last_update != {16'd4, 32'd9408})
@@ -145,6 +212,34 @@ module cdi_pocket_pause_control_tb;
         if (pause_clients || pause_media || pause_av) $fatal(1, "Early cancel left part of the machine paused");
         hold_cpu = 0;
 
+        // A cancellation that crosses while the oscillator is stopping must
+        // wait for the return through the audio domain before the next request.
+        @(negedge host_clk);
+        host_request = 1;
+        wait (pause_phase);
+        @(negedge host_clk);
+        host_request = 0;
+        if (phase_ready) $fatal(1, "Test missed the in-flight phase pause");
+        wait (!host_busy);
+        if (!phase_running || pause_clients || pause_media || pause_av)
+            $fatal(1, "Cancellation during phase drain did not release all clients");
+
+        // Once the image has passed validation, keep memory and each client
+        // parked until the last restore write has completed.
+        acquire();
+        @(negedge clk);
+        restore_commit = 1;
+        update_slot(2, 24576);
+        repeat (10) @(negedge clk);
+        if (!snapshot_owner || !snapshot_ready || !pause_clients || !pause_media || update_count != 3)
+            $fatal(1, "Media change interrupted a committed restoration");
+        restore_commit = 0;
+        host_request = 0;
+        wait (!pause_av);
+        av_quiet = 0;
+        wait (!host_busy && update_count == 4);
+        if (last_update != {16'd2, 32'd24576}) $fatal(1, "The deferred disc was lost after restore");
+
         // Reject DVC use, then verify a fresh request and APF Reset Enter still work.
         pause_allowed = 0;
         @(negedge host_clk);
@@ -161,7 +256,7 @@ module cdi_pocket_pause_control_tb;
         wait (!host_busy);
         if (host_paused || pause_clients || pause_media || snapshot_owner)
             $fatal(1, "APF Reset Enter left the interlock or SDRAM owned by capture");
-        $display("PASS: APF disc and region interlock, canceled ownership, early release and reset");
+        $display("PASS: APF interlock, CDIC tick drain, phase restore, cancellation and reset");
         $finish;
     end
 

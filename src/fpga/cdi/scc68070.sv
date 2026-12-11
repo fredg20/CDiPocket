@@ -7,6 +7,11 @@ module scc68070 (
     input pause_request,
     output pause_quiet,
     input peripheral_step,
+    input snapshot_hold,
+    input snapshot_write,
+    input [6:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input audio_prefetch_reset,
     input audio_prefetch_room,
     input audio_dma_request,
@@ -71,6 +76,20 @@ module scc68070 (
     wire cpu_held = pause_request && !cpu_cycle_pending && !reset;
     assign pause_quiet = cpu_held;
 
+    // Match TG68K_SNAPSHOT_WORDS in TG68K_Pack.vhd. The rest of the SCC68070
+    // follows the processor words. An outstanding bus cycle is never imported.
+    localparam [6:0] TG68K_WORDS = 7'd56;
+    wire snapshot_access = snapshot_hold && cpu_held && cpu_owns_bus && !peripheral_step;
+    wire snapshot_store = snapshot_access && snapshot_write;
+    wire restore_interrupts = snapshot_store && snapshot_addr == 7'd56;
+    wire restore_timer = snapshot_store && snapshot_addr == 7'd57;
+    wire restore_timer_phase = snapshot_store && snapshot_addr == 7'd58;
+    wire restore_uart = snapshot_store && snapshot_addr == 7'd59;
+    wire restore_uart_debug = snapshot_store && snapshot_addr == 7'd60;
+    wire restore_dma = snapshot_store && snapshot_addr >= 7'd64 && snapshot_addr < 7'd70;
+    wire [31:0] snapshot_tg68k, snapshot_rx_low, snapshot_tx;
+    wire [8:0] snapshot_rx_high;
+
 `ifdef VERILATOR
     // Simulation-only: clkena_in is TG68K's existing bus-stall enable.
     // Sampling it on the falling edge produces a stable clock gate for the
@@ -79,7 +98,7 @@ module scc68070 (
     wire tg68k_clk = clk & tg68k_clock_enable;
     always_ff @(negedge clk or posedge reset) begin
         if (reset) tg68k_clock_enable <= 1'b1;
-        else tg68k_clock_enable <= clkena_in;
+        else tg68k_clock_enable <= clkena_in || snapshot_access;
     end
 `else
     wire tg68k_clk = clk;
@@ -216,10 +235,12 @@ module scc68070 (
     assign iack4 = in4 && irq_ack && ack_ipl == 4;
     assign iack5 = in5 && irq_ack && ack_ipl == 5;
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_interrupts) begin
         if (reset) begin
             ipl_q <= 0;
             autovector_q <= 0;
+        end else if (restore_interrupts) begin
+            {autovector_q, ipl_q} <= snapshot_data_in[3:0];
         end else begin
             ipl_q <= ipl;
             autovector_q <= autovector;
@@ -248,7 +269,9 @@ module scc68070 (
         .audio_scr_prefetch(audio_scr_prefetch),
         .exec_pc_out(exec_pc),
         .debug_d0_out(compare_d0),
-        .skipFetch(skipFetch)
+        .skipFetch(skipFetch),
+        .snapshot_hold(snapshot_access), .snapshot_write(snapshot_store && snapshot_addr < TG68K_WORDS),
+        .snapshot_addr(snapshot_addr[5:0]), .snapshot_data_in(snapshot_data_in), .snapshot_data_out(snapshot_tg68k)
     );
     /*verilator tracing_on*/
 
@@ -304,9 +327,11 @@ module scc68070 (
     bit [15:0] timer1;  // unused in the CD-i
     bit [15:0] timer2;  // unused in the CD-i
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_timer_phase) begin
         if (reset) begin
             timer_status_register.t0_ov <= 0;
+        end else if (restore_timer_phase) begin
+            timer_status_register.t0_ov <= snapshot_data_in[8];
         end else if (timer0 == 16'hffff) begin
             timer_status_register.t0_ov <= 1;
             if (timer_status_register.t0_ov == 0) $display("Timer 0 Overflow On!");
@@ -320,10 +345,14 @@ module scc68070 (
     localparam bit [7:0] kTicksPerTimer0Digit = (96 * 2);
     bit [7:0] timer0_internal_cnt = 0;
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_timer || restore_timer_phase) begin
         if (reset) begin
             timer0 <= 0;
             timer0_internal_cnt <= 0;
+        end else if (restore_timer) begin
+            timer0 <= snapshot_data_in[15:0];
+        end else if (restore_timer_phase) begin
+            timer0_internal_cnt <= snapshot_data_in[7:0];
         end else if (timer0 == 16'hffff) begin
             timer0 <= timer_reload_register;
             timer0_internal_cnt <= 0;
@@ -344,7 +373,7 @@ module scc68070 (
 
     wire memory_access = !skipFetch && bus_ack && (internal_lds || internal_uds);
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_interrupts || restore_timer || restore_uart) begin
         if (reset) begin
             lir <= 0;
             picr1 <= 0;
@@ -353,6 +382,13 @@ module scc68070 (
             uart_mode_register <= 0;
             uart_command_register.receiver_enabled <= 0;
             uart_command_register.transmitter_enabled <= 0;
+        end else if (restore_interrupts) begin
+            {picr2, picr1, lir} <= snapshot_data_in[23:4];
+        end else if (restore_timer) begin
+            timer_reload_register <= snapshot_data_in[31:16];
+        end else if (restore_uart) begin
+            {uart_mode_register, uart_command_register.receiver_enabled,
+             uart_command_register.transmitter_enabled} <= snapshot_data_in[9:0];
         end else begin
 
             if (lir_cs && internal_lds && write_strobe) begin
@@ -471,9 +507,11 @@ module scc68070 (
 
     bit [26:0] debug_uart_fake_space_cnt = 0;
     bit debug_uart_fake_space_timed = 0;
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_uart_debug) begin
         if (reset) begin
             debug_uart_fake_space_cnt <= 0;
+        end else if (restore_uart_debug) begin
+            {debug_uart_fake_space_timed, debug_uart_fake_space_cnt} <= snapshot_data_in[27:0];
         end else if (debug_uart_fake_space_cnt < 27'd25000000) begin
             // This is a small hack to force the ROM into the self test
             // as this early in the lifetime of the machine,
@@ -495,7 +533,10 @@ module scc68070 (
         .rx_data      (uart_rx_data),
         .rx_data_valid(uart_rx_data_valid),
         .rx_data_ready(1'b1),                // always ready
-        .rx_pin       (uart_rx)
+        .rx_pin       (uart_rx),
+        .snapshot_write_low(snapshot_store && snapshot_addr == 7'd61),
+        .snapshot_write_high(snapshot_store && snapshot_addr == 7'd62),
+        .snapshot_data_in, .snapshot_data_low(snapshot_rx_low), .snapshot_data_high(snapshot_rx_high)
     );
 
     wire uart_tx_data_valid /*verilator public_flat_rd*/  = uart_transmit_holding_valid && uart_tx_data_ready;
@@ -509,15 +550,20 @@ module scc68070 (
         .tx_data(uart_transmit_holding_register),
         .tx_data_valid(uart_tx_data_valid),
         .tx_data_ready(uart_tx_data_ready),
-        .tx_pin(uart_tx)
+        .tx_pin(uart_tx),
+        .snapshot_write(snapshot_store && snapshot_addr == 7'd63),
+        .snapshot_data_in, .snapshot_data_out(snapshot_tx)
     );
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_uart) begin
         if (reset) begin
             uart_receive_holding_register <= 0;
             uart_receive_holding_valid <= 0;
             uart_transmit_holding_valid <= 0;
             uart_transmit_holding_register <= 0;
+        end else if (restore_uart) begin
+            {uart_receive_holding_valid, uart_transmit_holding_valid,
+             uart_receive_holding_register, uart_transmit_holding_register} <= snapshot_data_in[27:10];
         end else begin
             if (debug_uart_fake_space_timed) begin
                 // This is a small hack to force the ROM into the self test,
@@ -600,7 +646,35 @@ module scc68070 (
 
     assign done_out = (req1 && ack1 && dma[0].memory_transfer_counter == 0) || (req2 && ack2 && dma[1].memory_transfer_counter == 0);
 
-    always_ff @(posedge clk) if (peripheral_step || reset) begin
+    always_comb begin
+        snapshot_data_out = 0;
+        if (snapshot_access) begin
+            if (snapshot_addr < TG68K_WORDS) snapshot_data_out = snapshot_tg68k;
+            else case (snapshot_addr)
+                56: snapshot_data_out = {8'd0, picr2, picr1, lir, autovector_q, ipl_q};
+                57: snapshot_data_out = {timer_reload_register, timer0};
+                58: snapshot_data_out = {23'd0, timer_status_register.t0_ov, timer0_internal_cnt};
+                59: snapshot_data_out = {4'd0, uart_receive_holding_valid, uart_transmit_holding_valid,
+                                         uart_receive_holding_register, uart_transmit_holding_register,
+                                         uart_mode_register, uart_command_register.receiver_enabled,
+                                         uart_command_register.transmitter_enabled};
+                60: snapshot_data_out = {4'd0, debug_uart_fake_space_timed, debug_uart_fake_space_cnt};
+                61: snapshot_data_out = snapshot_rx_low;
+                62: snapshot_data_out = {23'd0, snapshot_rx_high};
+                63: snapshot_data_out = snapshot_tx;
+                64, 67: snapshot_data_out = dma[snapshot_addr == 67].memory_address_counter;
+                65, 68: snapshot_data_out = {dma[snapshot_addr == 68].memory_transfer_counter,
+                                             dma[snapshot_addr == 68].status, dma[snapshot_addr == 68].error};
+                66, 69: snapshot_data_out = {dma[snapshot_addr == 69].sequence_control,
+                                             dma[snapshot_addr == 69].channel_control,
+                                             dma[snapshot_addr == 69].device_control,
+                                             dma[snapshot_addr == 69].operation_control};
+                default: ;
+            endcase
+        end
+    end
+
+    always_ff @(posedge clk) if (peripheral_step || reset || restore_dma) begin
         int i;
         for (i = 0; i < 2; i++) begin
             if (reset) begin
@@ -610,6 +684,14 @@ module scc68070 (
                 dma[i].sequence_control <= 0;
                 dma[i].error <= 0;
                 dma[i].status <= 0;
+            end else if (restore_dma) begin
+                case (snapshot_addr - 7'(64 + 3 * i))
+                    7'd0: dma[i].memory_address_counter <= snapshot_data_in;
+                    7'd1: {dma[i].memory_transfer_counter, dma[i].status, dma[i].error} <= snapshot_data_in;
+                    7'd2: {dma[i].sequence_control, dma[i].channel_control,
+                           dma[i].device_control, dma[i].operation_control} <= snapshot_data_in;
+                    default: ;
+                endcase
             end else begin
                 if (done_out) begin
                     dma[i].status.channel_active <= 0;

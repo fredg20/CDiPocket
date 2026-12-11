@@ -12,6 +12,9 @@ module cdi_savestate_pause (
     output wire pause_media,
     input  wire media_quiet,
     input  wire cdic_sector_quiet,
+    output wire pause_phase,
+    input  wire phase_ready,
+    input  wire phase_running,
 
     output wire pause_av,
     input  wire av_quiet,
@@ -23,21 +26,23 @@ module cdi_savestate_pause (
     output wire snapshot_ready,
     output wire snapshot_refresh
 );
-    typedef enum logic [2:0] {RUNNING, DRAIN_CLIENTS, DRAIN_MEDIA, DRAIN_AV, SNAPSHOT, RESUME_AV} pause_state;
+    typedef enum logic [2:0] {RUNNING, DRAIN_CLIENTS, DRAIN_MEDIA, DRAIN_PHASE,
+                             DRAIN_AV, SNAPSHOT, RESUME_AV} pause_state;
     pause_state state = RUNNING;
 
     assign pause_clients = state != RUNNING;
-    assign pause_media = state == DRAIN_MEDIA || state == DRAIN_AV || state == SNAPSHOT || state == RESUME_AV;
+    assign pause_media = state == DRAIN_MEDIA || pause_phase;
+    assign pause_phase = state == DRAIN_PHASE || state == DRAIN_AV || state == SNAPSHOT || state == RESUME_AV;
     assign pause_av = state == DRAIN_AV || state == SNAPSHOT;
     assign snapshot_owner = state == SNAPSHOT;
-    assign snapshot_ready = snapshot_owner && pause_request && !memory_busy && !refresh_due;
+    assign snapshot_ready = snapshot_owner && pause_request && phase_ready && !memory_busy && !refresh_due;
     assign snapshot_refresh = snapshot_owner && !memory_busy && refresh_due;
 
     always @(posedge clk) begin
         if (reset) begin
             state <= RUNNING;
         end else case (state)
-            RUNNING: if (pause_request) state <= DRAIN_CLIENTS;
+            RUNNING: if (pause_request && phase_running) state <= DRAIN_CLIENTS;
             DRAIN_CLIENTS: begin
                 // Finish CPU and CDIC work before asking the media path to stop.
                 if (!pause_request) state <= RUNNING;
@@ -45,7 +50,14 @@ module cdi_savestate_pause (
             end
             DRAIN_MEDIA: begin
                 if (!pause_request) state <= RUNNING;
-                else if (media_quiet && cdic_sector_quiet) state <= DRAIN_AV;
+                else if (media_quiet && cdic_sector_quiet) state <= DRAIN_PHASE;
+            end
+            DRAIN_PHASE: begin
+                // Keep the CDIC and audio stepping until the last crossed tick arrives.
+                if (phase_ready) begin
+                    if (!pause_request || !media_quiet || !cdic_sector_quiet) state <= RUNNING;
+                    else state <= DRAIN_AV;
+                end
             end
             DRAIN_AV: begin
                 if (!pause_request || !media_quiet || !cdic_sector_quiet) state <= RESUME_AV;
@@ -53,7 +65,7 @@ module cdi_savestate_pause (
             end
             SNAPSHOT: begin
                 // Keep ownership until the last access (including refresh) is done.
-                if (!pause_request && !memory_busy && !refresh_due) state <= RESUME_AV;
+                if (!pause_request && phase_ready && !memory_busy && !refresh_due) state <= RESUME_AV;
             end
             RESUME_AV: begin
                 // The renderer can need another field before its original raster position returns.

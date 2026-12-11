@@ -11,6 +11,10 @@ module audiodecoder (
     input clk,
     input enable,
     input reset,
+    input snapshot_write,
+    input [2:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input reset_filter_on_start,
     input abort_playback,
 
@@ -31,7 +35,7 @@ module audiodecoder (
     output bit disable_audiomap  // flag, when 0xff coding is detected
 );
 
-    enum {
+    typedef enum bit [3:0] {
         IDLE,
         // XA ADPCM handling
         DETECT_CODING,
@@ -49,7 +53,8 @@ module audiodecoder (
         CDDA_READ,
         CDDA_PROCESS,
         CDDA_WAIT
-    } decoder_state;
+    } decoder_state_t;
+    decoder_state_t decoder_state;
 
     assign idle = decoder_state == IDLE;
 
@@ -359,5 +364,35 @@ module audiodecoder (
                 end
             endcase
         end
+    end else if (snapshot_write) begin
+        case (snapshot_addr)
+            0: begin
+                {sample_channel, out.write, disable_audiomap, mem_addr_byte_selector_q, mem_ack_q,
+                 abort_playback_latch, data_cnt, block_cnt, group_cnt, gain_shift, filter_index} <= snapshot_data_in[30:4];
+                decoder_state <= decoder_state_t'(snapshot_data_in[3:0]);
+            end
+            1: {block_addr, data_addr} <= snapshot_data_in[27:0];
+            2: {playback_coding_out, playback_coding} <= snapshot_data_in[15:0];
+            3: sample <= snapshot_data_in;
+            4: mac <= snapshot_data_in;
+            5: {old_samples[0][1], old_samples[0][0]} <= snapshot_data_in;
+            6: {old_samples[1][1], old_samples[1][0]} <= snapshot_data_in;
+            default: ;
+        endcase
+    end
+
+    always_comb begin
+        case (snapshot_addr)
+            0: snapshot_data_out = {1'b0, sample_channel, out.write, disable_audiomap, mem_addr_byte_selector_q,
+                                    mem_ack_q, abort_playback_latch, data_cnt, block_cnt, group_cnt,
+                                    gain_shift, filter_index, decoder_state};
+            1: snapshot_data_out = {4'd0, block_addr, data_addr};
+            2: snapshot_data_out = {16'd0, playback_coding_out, playback_coding};
+            3: snapshot_data_out = sample;
+            4: snapshot_data_out = mac;
+            5: snapshot_data_out = {old_samples[0][1], old_samples[0][0]};
+            6: snapshot_data_out = {old_samples[1][1], old_samples[1][0]};
+            default: snapshot_data_out = 0;
+        endcase
     end
 endmodule

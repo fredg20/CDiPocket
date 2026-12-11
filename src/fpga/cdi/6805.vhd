@@ -140,8 +140,12 @@ ENTITY UR6805 IS
      extirq     : in  std_logic;
      timerirq   : in  std_logic;
      sciirq     : in  std_logic;
+     snapshot_write : in std_logic;
+     snapshot_addr  : in std_logic_vector(1 downto 0);
+     snapshot_data_in  : in std_logic_vector(31 downto 0);
+     snapshot_data_out : out std_logic_vector(31 downto 0);
      addr       : out std_logic_vector(15 downto 0);
-     wr         : out std_logic;
+     wr         : buffer std_logic;
      datain     : in  std_logic_vector(7 downto 0);
      state      : out std_logic_vector(3 downto 0);
      dataout    : out std_logic_vector(7 downto 0)
@@ -239,6 +243,13 @@ begin
              traceOpCode;
 
   state <= mainFSM;
+
+  with snapshot_addr select snapshot_data_out <=
+    regPC & regSP when "00",
+    temp & regX & regA when "01",
+    '0' & help & mainFSM & addrMux & dataMux & wr & flagH & flagI & flagN & flagZ & flagC &
+      extirq_d & timerirq_d & sciirq_d & extIrqRequest & timerIrqRequest & sciIrqRequest when "10",
+    x"000" & "00" & trace & trace_i & traceOpCode & opcode when others;
   
   mask0(0) <= "11111110";
   mask0(1) <= "11111101";
@@ -289,7 +300,39 @@ begin
       mainFSM <= "0000";
     else
       if rising_edge(clk) then
-      if enable = '1' then
+      if snapshot_write = '1' and enable = '0' then
+        case snapshot_addr is
+          when "00" =>
+            regPC <= snapshot_data_in(31 downto 16);
+            regSP <= snapshot_data_in(15 downto 0);
+          when "01" =>
+            temp <= snapshot_data_in(31 downto 16);
+            regX <= snapshot_data_in(15 downto 8);
+            regA <= snapshot_data_in(7 downto 0);
+          when "10" =>
+            help    <= snapshot_data_in(30 downto 23);
+            mainFSM <= snapshot_data_in(22 downto 19);
+            addrMux <= snapshot_data_in(18 downto 16);
+            dataMux <= snapshot_data_in(15 downto 12);
+            wr      <= snapshot_data_in(11);
+            flagH   <= snapshot_data_in(10);
+            flagI   <= snapshot_data_in(9);
+            flagN   <= snapshot_data_in(8);
+            flagZ   <= snapshot_data_in(7);
+            flagC   <= snapshot_data_in(6);
+            extirq_d <= snapshot_data_in(5);
+            timerirq_d <= snapshot_data_in(4);
+            sciirq_d <= snapshot_data_in(3);
+            extIrqRequest <= snapshot_data_in(2);
+            timerIrqRequest <= snapshot_data_in(1);
+            sciIrqRequest <= snapshot_data_in(0);
+          when others =>
+            trace <= snapshot_data_in(17);
+            trace_i <= snapshot_data_in(16);
+            traceOpCode <= snapshot_data_in(15 downto 8);
+            opcode <= snapshot_data_in(7 downto 0);
+        end case;
+      elsif enable = '1' then
         extirq_d <= extirq;
         timerirq_d <= timerirq;
         sciirq_d <= sciirq;

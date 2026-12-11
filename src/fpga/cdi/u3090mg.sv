@@ -6,6 +6,9 @@
 module u3090mg (
     input clk,
     input enable,
+    input snapshot_write,
+    input [31:0] snapshot_data_in,
+    output wire [31:0] snapshot_data_out,
 
     input sda_in,
     output bit sda_out,
@@ -16,12 +19,13 @@ module u3090mg (
 
     bit [7:0] ram[16];
 
-    enum bit [3:0] {
+    typedef enum bit [3:0] {
         IDLE,
         DEVICE_ADR,
         READ,
         WRITE
-    } state;
+    } i2c_state_t;
+    i2c_state_t state;
 
     bit [7:0] shiftreg;
     bit [3:0] cnt = 0;
@@ -31,7 +35,12 @@ module u3090mg (
     bit sda_q;
     bit scl_q;
 
-    always_ff @(posedge clk) if (enable) begin
+    assign snapshot_data_out = {13'd0, state, shiftreg, cnt, sda_out, sda_q, scl_q};
+
+    always_ff @(posedge clk) if (snapshot_write && !enable) begin
+        state <= i2c_state_t'(snapshot_data_in[18:15]);
+        {shiftreg, cnt, sda_out, sda_q, scl_q} <= snapshot_data_in[14:0];
+    end else if (enable) begin
         sda_q <= sda;
         scl_q <= scl;
 

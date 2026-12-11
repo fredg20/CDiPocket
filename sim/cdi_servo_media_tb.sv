@@ -10,7 +10,7 @@ module cdi_servo_media_tb;
     bit cd_img_mounted = 0, cd_img_mount = 0;
     wire quirk_force_mode_fault, tray_is_closed;
     parallel_spi spi();
-    servo_hle servo (.*);
+    servo_hle servo (.snapshot_write(1'b0), .snapshot_data_in(32'd0), .snapshot_data_out(), .*);
 
     task automatic transfer(input [7:0] out_byte, input [7:0] expected);
         @(negedge clk);

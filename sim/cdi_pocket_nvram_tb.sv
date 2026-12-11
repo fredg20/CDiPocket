@@ -54,13 +54,19 @@ module cdi_pocket_nvram_tb;
     wire [7:0] cpu_dout;
     reg cpu_cs = 0, cpu_write = 0;
     wire cpu_ack;
+    reg [55:0] host_rtc = 56'h00261203123456;
+    reg rtc_write = 0, rtc_high = 0;
+    reg [31:0] rtc_data_in = 0;
+    wire [31:0] rtc_data_out;
     synch_3 reset_sync (.clk(clk), .i(reset_n), .o(reset_n_core));
     mk48t08b nvram (
         .clk, .reset(!reset_n_core || !core_idle), .cpu_address, .cpu_din, .cpu_dout,
         .cs(cpu_cs), .write_strobe(cpu_write), .bus_ack(cpu_ack),
         .nvram_backup_restore_adr(nvram_addr), .nvram_restore_data(restore_data),
         .nvram_backup_data(backup_data), .nvram_restore_write(restore_write),
-        .nvram_allow_cpu_access(core_idle), .hps_rtc(65'h00261203123456)
+        .nvram_allow_cpu_access(core_idle), .hps_rtc({9'd0, host_rtc}),
+        .snapshot_rtc_write(rtc_write), .snapshot_rtc_high(rtc_high),
+        .snapshot_rtc_in(rtc_data_in), .snapshot_rtc_out(rtc_data_out)
     );
 
     task automatic write_word(input [31:0] addr, input [31:0] value);
@@ -136,6 +142,40 @@ module cdi_pocket_nvram_tb;
     task automatic wait_ready;
         wait (ready && core_idle);
         repeat (4) @(negedge clk);
+    endtask
+
+    task automatic check_rtc_restore;
+        reg [31:0] date_high, date_low;
+        rtc_high = 0;
+        @(negedge clk);
+        date_low = rtc_data_out;
+        rtc_high = 1;
+        @(negedge clk);
+        date_high = rtc_data_out;
+        host_rtc = 56'h04260504112233;
+        expect_cpu(13'h1ff9, 8'h33);
+
+        rtc_high = 0;
+        rtc_data_in = date_low;
+        rtc_write = 1;
+        @(negedge clk);
+        rtc_write = 0;
+        expect_cpu(13'h1ff9, 8'h33);
+        rtc_high = 1;
+        rtc_data_in = date_high;
+        rtc_write = 1;
+        @(negedge clk);
+        rtc_write = 0;
+        expect_cpu(13'h1ff9, 8'h56);
+        expect_cpu(13'h1ffe, 8'h12);
+        expect_cpu(13'h1ffc, 8'h01);
+        expect_cpu(13'd1, 8'hDE);
+
+        host_rtc = 56'h04260504112234;
+        expect_cpu(13'h1ff9, 8'h34);
+        expect_cpu(13'h1ffe, 8'h05);
+        expect_cpu(13'h1ffc, 8'h05);
+        $display("PASS: full RTC restore, atomic activation and subsequent host update");
     endtask
 
     integer index;
@@ -237,6 +277,7 @@ module cdi_pocket_nvram_tb;
         expect_cpu(13'd1, 8'hDE);
         expect_cpu(13'h1ff7, 8'hAD);
         expect_cpu(13'h1ff9, 8'h56);
+        check_rtc_restore();
         $display("PASS: fresh save table length and snapshot, existing file restore, malformed transfer and retry");
         $finish;
     end

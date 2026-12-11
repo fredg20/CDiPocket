@@ -128,6 +128,12 @@ package TG68K_Pack is
 
 	constant lastOpcBit			: integer := 88;
 
+
+	constant TG68K_KERNEL_WORDS : natural := 47;
+	constant TG68K_SNAPSHOT_WORDS : natural := 56;
+	subtype tg68k_word is std_logic_vector(31 downto 0);
+	type tg68k_words is array (natural range <>) of tg68k_word;
+
 	component TG68K_ALU
 	generic(
 		MUL_Mode :integer;			--0=>16Bit,		1=>32Bit,	2=>switchable with CPU(1),		3=>no MUL,  
@@ -176,7 +182,12 @@ package TG68K_Pack is
 		Flags						: buffer std_logic_vector(7 downto 0);
 		c_out						: buffer std_logic_vector(2 downto 0);
 		addsub_q					: buffer std_logic_vector(31 downto 0);
-		ALUout					: out std_logic_vector(31 downto 0)
+		ALUout					: out std_logic_vector(31 downto 0);
+		snapshot_hold     : in std_logic;
+		snapshot_write    : in std_logic;
+		snapshot_index    : in natural range 0 to 63;
+		snapshot_data_in  : in tg68k_word;
+		snapshot_data_out : out tg68k_word
 	);
 	end component;
 

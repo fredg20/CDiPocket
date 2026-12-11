@@ -1,6 +1,10 @@
-module pointing_device (
+module pointing_device #(parameter [18:0] BYTE_TICKS = 19'd250000) (
     input clk,
     input enable,
+    input snapshot_write,
+    input [1:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input wire [15:0] mister_joystick,
     input wire [15:0] mister_joystick_analog,
     input wire [24:0] mister_mouse,
@@ -32,7 +36,7 @@ module pointing_device (
     // 1200 baud is eqivalent to 120 byte/s
     // 30e6 / 120 is 250000
     // For overclocking: 30e6 / 50 Hz video / 3 = 200000
-    wire [18:0] kTicksPerByte = overclock ? 200000 : 250000;
+    wire [18:0] kTicksPerByte = overclock ? 19'd200000 : BYTE_TICKS;
 
     typedef enum bit [2:0] {
         DEVICE_ID,  // Always start with this after RTS is asserted
@@ -63,8 +67,11 @@ module pointing_device (
 
     bit signed [7:0] speed;
 
-    bit signed [7:0] x_analog;
-    bit signed [7:0] y_analog;
+    bit signed [5:0] analog_rom_x, analog_rom_y;
+    bit signed [7:0] restored_analog_x, restored_analog_y;
+    bit analog_restored = 0;
+    wire signed [7:0] x_analog = analog_restored ? restored_analog_x : 8'(analog_rom_x);
+    wire signed [7:0] y_analog = analog_restored ? restored_analog_y : 8'(analog_rom_y);
 
     // A table preserves the signed response curve while sharing FPGA block RAM.
     (* ramstyle = "M10K" *) reg signed [5:0] analog_delta [0:255];
@@ -73,8 +80,15 @@ module pointing_device (
             analog_delta[i] = 6'(deadzone_calc(8'(i)) / 6);
     end
     always_ff @(posedge clk) if (enable) begin
-        x_analog <= 8'(analog_delta[mister_joystick_analog[7:0]]);
-        y_analog <= 8'(analog_delta[mister_joystick_analog[15:8]]);
+        analog_rom_x <= analog_delta[mister_joystick_analog[7:0]];
+        analog_rom_y <= analog_delta[mister_joystick_analog[15:8]];
+    end
+    always_ff @(posedge clk) begin
+        if (enable) analog_restored <= 0;
+        else if (snapshot_write && snapshot_addr == 2'd2) begin
+            {restored_analog_x, restored_analog_y} <= snapshot_data_in[31:16];
+            analog_restored <= 1;
+        end
     end
 
     bit signed [7:0] x;
@@ -169,7 +183,29 @@ module pointing_device (
         if (enable && serial_out.write) $display("INPUT SERIAL %x", serial_out.data);
     end
 
-    always_ff @(posedge clk) if (enable) begin
+    always_comb begin
+        case (snapshot_addr)
+            2'd0: snapshot_data_out = {state, device_type, cnt, serial_out.write, serial_out.data};
+            2'd1: snapshot_data_out = {1'b0, frame[0], frame[1], frame[2], accel,
+                                       b1_q, b2_q, mouse_event_q, significant_mouse_movement_latch};
+            2'd2: snapshot_data_out = {x_analog, y_analog, x_q, y_q};
+            2'd3: snapshot_data_out = {6'd0, x_mouse_acc, y_mouse_acc};
+        endcase
+    end
+
+    always_ff @(posedge clk) if (snapshot_write && !enable) begin
+        case (snapshot_addr)
+            2'd0: begin
+                state <= e_state'(snapshot_data_in[31:29]);
+                device_type <= e_device_type'(snapshot_data_in[28]);
+                {cnt, serial_out.write, serial_out.data} <= snapshot_data_in[27:0];
+            end
+            2'd1: {frame[0], frame[1], frame[2], accel, b1_q, b2_q, mouse_event_q,
+                   significant_mouse_movement_latch} <= snapshot_data_in[30:0];
+            2'd2: {x_q, y_q} <= snapshot_data_in[15:0];
+            2'd3: {x_mouse_acc, y_mouse_acc} <= snapshot_data_in[25:0];
+        endcase
+    end else if (enable) begin
         serial_out.write <= 0;
         mouse_event_q <= mouse_event;
 

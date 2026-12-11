@@ -6,6 +6,10 @@ module delta_yuv_decoder (
     input clk,
     input enable,
     input reset,
+    input snapshot_write,
+    input [2:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input st,
     pixelstream src,
     input yuv_s absolute_start_yuv,
@@ -18,11 +22,12 @@ module delta_yuv_decoder (
     bit signed [9:0] g;
     bit signed [9:0] b;
 
-    enum bit [3:0] {
+    typedef enum bit [3:0] {
         IDLE,
         STATE_UY,
         STATE_VY
-    } state = IDLE;
+    } dyuv_state_t;
+    dyuv_state_t state = IDLE;
 
     // Dequantizer Table according to Table 7-1
     localparam bit [7:0] dyuv_deltas[16] = '{
@@ -196,7 +201,29 @@ module delta_yuv_decoder (
             endcase
 
         end
+    end else if (snapshot_write) begin
+        case (snapshot_addr)
+            0: current_color <= snapshot_data_in[23:0];
+            1: t0 <= snapshot_data_in[23:0];
+            2: t1 <= snapshot_data_in[23:0];
+            3: t2 <= snapshot_data_in[23:0];
+            4: begin
+                {write, delayed_write} <= snapshot_data_in[6:4];
+                state <= dyuv_state_t'(snapshot_data_in[3:0]);
+            end
+            default: ;
+        endcase
     end
 
+    always_comb begin
+        case (snapshot_addr)
+            0: snapshot_data_out = {8'd0, current_color};
+            1: snapshot_data_out = {8'd0, t0};
+            2: snapshot_data_out = {8'd0, t1};
+            3: snapshot_data_out = {8'd0, t2};
+            4: snapshot_data_out = {25'd0, write, delayed_write, state};
+            default: snapshot_data_out = 0;
+        endcase
+    end
 endmodule
 

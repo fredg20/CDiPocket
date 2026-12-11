@@ -20,7 +20,12 @@ entity tg68kdotc_verilog_wrapper is
       audio_scr_prefetch : in std_logic := '0';
       exec_pc_out    : out std_logic_vector(31 downto 0);
       debug_d0_out   : out std_logic_vector(31 downto 0);
-      skipFetch      : out std_logic
+      skipFetch      : out std_logic;
+      snapshot_hold     : in std_logic := '0';
+      snapshot_write    : in std_logic := '0';
+      snapshot_addr     : in std_logic_vector(5 downto 0) := (others => '0');
+      snapshot_data_in  : in std_logic_vector(31 downto 0) := (others => '0');
+      snapshot_data_out : out std_logic_vector(31 downto 0)
   );
 end entity;
 
@@ -48,7 +53,12 @@ begin
       audio_scr_prefetch => audio_scr_prefetch,
       exec_pc_out => exec_pc_out,
       debug_d0_out => debug_d0_out,
-      skipFetch => skipFetch
+      skipFetch => skipFetch,
+      snapshot_hold => snapshot_hold,
+      snapshot_write => snapshot_write,
+      snapshot_addr => snapshot_addr,
+      snapshot_data_in => snapshot_data_in,
+      snapshot_data_out => snapshot_data_out
     );
 
 end architecture;

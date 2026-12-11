@@ -3,6 +3,9 @@ module servo_hle (
     input clk,
     input reset,
     input enable,
+    input snapshot_write,
+    input [31:0] snapshot_data_in,
+    output wire [31:0] snapshot_data_out,
     parallel_spi.slave spi,
     output bit quirk_force_mode_fault,
     input audio_cd_in_tray,
@@ -11,7 +14,7 @@ module servo_hle (
     output tray_is_closed
 );
 
-    enum bit [6:0] {
+    typedef enum bit [6:0] {
         IDLE,
         PROVIDE_B0_0,
         PROVIDE_B0_1,
@@ -23,18 +26,21 @@ module servo_hle (
         PROVIDE_B0_13,
         PROVIDE_B0_14,
         PROVIDE_B0_15
-    } com_state = IDLE;
+    } command_state_t;
+    command_state_t com_state = IDLE;
 
-    enum bit [1:0] {
+    typedef enum bit [1:0] {
         NO_DISC,
         CDI,
         AUDIO
-    } disc_state = NO_DISC;
+    } disc_state_t;
+    disc_state_t disc_state = NO_DISC;
 
-    enum bit [1:0] {
+    typedef enum bit [1:0] {
         CLOSED,
         OPEN
-    } tray_state = CLOSED;
+    } tray_state_t;
+    tray_state_t tray_state = CLOSED;
 
     assign tray_is_closed = tray_state == CLOSED;
 
@@ -69,6 +75,8 @@ module servo_hle (
     bit disc_was_mounted = 0;
     bit media_status_pending = 0;
     wire disc_removed = disc_was_mounted && !cd_img_mounted;
+    assign snapshot_data_out = {3'd0, com_state, disc_state, tray_state, mode_fault_cnt,
+                                disc_was_mounted, media_status_pending, quirk_force_mode_fault};
 
     always_comb begin
         spi.miso = 8'hff;
@@ -99,7 +107,7 @@ module servo_hle (
         if (enable && spi.write) $display("SERVO %x %x", spi.mosi, spi.miso);
     end
 
-    always_ff @(posedge clk) if (enable || reset) begin
+    always_ff @(posedge clk) if (enable || reset || snapshot_write) begin
 
         if (reset) begin
             mode_fault_cnt <= 0;
@@ -109,6 +117,11 @@ module servo_hle (
             disc_state <= cd_img_mounted ? (audio_cd_in_tray ? AUDIO : CDI) : NO_DISC;
             disc_was_mounted <= cd_img_mounted;
             media_status_pending <= 0;
+        end else if (!enable) begin
+            com_state <= command_state_t'(snapshot_data_in[28:22]);
+            disc_state <= disc_state_t'(snapshot_data_in[21:20]);
+            tray_state <= tray_state_t'(snapshot_data_in[19:18]);
+            {mode_fault_cnt, disc_was_mounted, media_status_pending, quirk_force_mode_fault} <= snapshot_data_in[17:0];
         end else begin
             disc_was_mounted <= cd_img_mounted;
             if (perform_mode_fault != 0) begin

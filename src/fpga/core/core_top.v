@@ -302,8 +302,29 @@ wire        autoplay_selected = bridge_addr == 32'h1400000C;
 reg  [1:0]  region_mode = 0;
 reg         autoplay_enabled = 1'b1;
 wire        pause_busy, paused;
-`ifdef CDI_POCKET_PAUSE_DIAGNOSTIC
+wire [43:0] snapshot_phase;
+wire        state_identity_ready;
+wire [1:0]  state_identity_flags;
+wire [31:0] state_bios_crc, state_slave_crc;
+wire [255:0] state_disc_identity;
+wire        snapshot_copy_active, snapshot_copy_done, snapshot_copy_error;
+wire [31:0] snapshot_copy_cycles;
+wire        apf_state_selected;
+wire [31:0] apf_state_read_data;
+`ifdef CDI_POCKET_SAVESTATE_DIAGNOSTIC
+`define CDI_ENABLE_PAUSE_REGISTERS
+`elsif CDI_POCKET_PAUSE_DIAGNOSTIC
+`define CDI_ENABLE_PAUSE_REGISTERS
+`endif
+`ifdef CDI_ENABLE_PAUSE_REGISTERS
 wire        pause_selected = bridge_addr == 32'h14000014;
+wire        copy_selected = bridge_addr == 32'h1400004C;
+wire        copy_cycles_selected = bridge_addr == 32'h14000050;
+wire        snapshot_copy_start = bridge_wr && copy_selected;
+wire        phase_high_selected = bridge_addr == 32'h14000044;
+wire        phase_low_selected = bridge_addr == 32'h14000048;
+wire        identity_selected = bridge_addr >= 32'h14000018 && bridge_addr <= 32'h14000040 && bridge_addr[1:0] == 0;
+wire [2:0]  identity_word = bridge_addr[4:2] - 3'd1;
 reg         pause_request = 0;
 always @(posedge clk_74a) begin
     if (!reset_n) pause_request <= 0;
@@ -311,6 +332,7 @@ always @(posedge clk_74a) begin
 end
 `else
 wire        pause_request = 1'b0;
+wire        snapshot_copy_start = 1'b0;
 `endif
 
 always @(posedge clk_74a) begin
@@ -324,6 +346,8 @@ end
 always @(*) begin
     if (bridge_addr[31:24] == 8'hF8)
         bridge_rd_data = cmd_bridge_rd_data;
+    else if (apf_state_selected)
+        bridge_rd_data = apf_state_read_data;
     else if (slave_rom_selected && slave_rom_ready)
         bridge_rd_data = slave_rom_rd_data;
     else if (nvram_selected)
@@ -336,9 +360,25 @@ always @(*) begin
         bridge_rd_data = {31'd0, autoplay_enabled};
     else if (disc_status_selected)
         bridge_rd_data = {29'd0, disc_error};
-`ifdef CDI_POCKET_PAUSE_DIAGNOSTIC
+`ifdef CDI_ENABLE_PAUSE_REGISTERS
     else if (pause_selected)
         bridge_rd_data = {29'd0, paused, pause_busy, pause_request};
+    else if (copy_selected)
+        bridge_rd_data = {29'd0, snapshot_copy_error, snapshot_copy_done, snapshot_copy_active};
+    else if (copy_cycles_selected)
+        bridge_rd_data = snapshot_copy_cycles;
+    else if (phase_high_selected)
+        bridge_rd_data = paused ? {20'd0, snapshot_phase[43:32]} : 32'd0;
+    else if (phase_low_selected)
+        bridge_rd_data = paused ? snapshot_phase[31:0] : 32'd0;
+    else if (identity_selected) begin
+        case (bridge_addr[7:0])
+            8'h18: bridge_rd_data = {29'd0, state_identity_flags, state_identity_ready};
+            8'h1c: bridge_rd_data = state_bios_crc;
+            8'h20: bridge_rd_data = state_slave_crc;
+            default: bridge_rd_data = state_disc_identity[255 - 32 * identity_word -: 32];
+        endcase
+    end
 `endif
     else
         bridge_rd_data = 0;
@@ -380,22 +420,16 @@ end
     wire     [31:0] rtc_time_bcd;
     wire            rtc_valid;
 
-    wire            savestate_supported = 1'b0;
-    wire    [31:0]  savestate_addr = 32'd0;
-    wire    [31:0]  savestate_size = 32'd0;
-    wire    [31:0]  savestate_maxloadsize = 32'd0;
+    wire            savestate_supported;
+    wire    [31:0]  savestate_addr;
+    wire    [31:0]  savestate_size;
 
     wire            savestate_start;
-    wire            savestate_start_ack = savestate_start;
-    wire            savestate_start_busy = 1'b0;
-    wire            savestate_start_ok = 1'b0;
-    wire            savestate_start_err = savestate_start;
+    wire            savestate_start_ack, savestate_start_busy, savestate_start_ok, savestate_start_err;
 
     wire            savestate_load;
-    wire            savestate_load_ack = savestate_load;
-    wire            savestate_load_busy = 1'b0;
-    wire            savestate_load_ok = 1'b0;
-    wire            savestate_load_err = savestate_load;
+    wire            savestate_load_query;
+    wire            savestate_load_ack, savestate_load_busy, savestate_load_ok, savestate_load_err;
     
     wire            osnotify_inmenu;
 
@@ -457,7 +491,7 @@ core_bridge_cmd icb (
     .savestate_supported    ( savestate_supported ),
     .savestate_addr         ( savestate_addr ),
     .savestate_size         ( savestate_size ),
-    .savestate_maxloadsize  ( savestate_maxloadsize ),
+    .savestate_maxloadsize  ( savestate_size ),
 
     .savestate_start        ( savestate_start ),
     .savestate_start_ack    ( savestate_start_ack ),
@@ -466,6 +500,7 @@ core_bridge_cmd icb (
     .savestate_start_err    ( savestate_start_err ),
 
     .savestate_load         ( savestate_load ),
+    .savestate_load_query   ( savestate_load_query ),
     .savestate_load_ack     ( savestate_load_ack ),
     .savestate_load_busy    ( savestate_load_busy ),
     .savestate_load_ok      ( savestate_load_ok ),
@@ -503,12 +538,30 @@ cdi_pocket_system #(.PROBE_ONLY(2)) cdi (
 cdi_pocket_system #(.PROBE_ONLY(3)) cdi (
 `elsif CDI_POCKET_BOOT_PROBE
 cdi_pocket_system #(.PROBE_ONLY(1)) cdi (
+`elsif CDI_POCKET_SAVESTATE_DIAGNOSTIC
+cdi_pocket_system #(.TRACK_IDENTITY(1), .PHASE_CONTROL(1), .APF_SAVESTATES(1)) cdi (
+`elsif CDI_POCKET_PAUSE_DIAGNOSTIC
+    cdi_pocket_system #(.TRACK_IDENTITY(1), .PHASE_CONTROL(1)) cdi (
 `else
 cdi_pocket_system cdi (
 `endif
     .host_clk(clk_74a), .host_reset_n(reset_n),
     .region_mode(region_mode), .autoplay_enabled(autoplay_enabled),
     .pause_request(pause_request), .pause_busy(pause_busy), .paused(paused),
+    .snapshot_phase_write(1'b0), .snapshot_phase_data(44'd0), .snapshot_phase(snapshot_phase), .snapshot_access_ready(),
+    .snapshot_copy_start(snapshot_copy_start), .snapshot_copy_full(bridge_wr_data[31]),
+    .snapshot_copy_pages(bridge_wr_data[19:0]),
+    .snapshot_copy_active(snapshot_copy_active), .snapshot_copy_done(snapshot_copy_done),
+    .snapshot_copy_error(snapshot_copy_error), .snapshot_copy_cycles(snapshot_copy_cycles),
+    .apf_save_request(savestate_start), .apf_load_query(savestate_load_query), .apf_load_request(savestate_load),
+    .apf_state_supported(savestate_supported), .apf_state_addr(savestate_addr), .apf_state_bytes(savestate_size),
+    .apf_save_result({savestate_start_err, savestate_start_ok, savestate_start_busy, savestate_start_ack}),
+    .apf_load_result({savestate_load_err, savestate_load_ok, savestate_load_busy, savestate_load_ack}),
+    .apf_state_selected(apf_state_selected), .apf_state_read_data(apf_state_read_data),
+    .native_snapshot_hold(1'b0), .native_snapshot_write(1'b0), .native_snapshot_block(3'd0),
+    .native_snapshot_addr(14'd0), .native_snapshot_data_in(32'd0), .native_snapshot_ready(), .native_snapshot_data_out(),
+    .state_identity_ready(state_identity_ready), .state_identity_flags(state_identity_flags),
+    .state_bios_crc(state_bios_crc), .state_slave_crc(state_slave_crc), .state_disc_identity(state_disc_identity),
     .boot_done(status_boot_done), .setup_done(status_setup_done), .running(status_running),
     .rtc_valid(rtc_valid), .rtc_date_bcd(rtc_date_bcd), .rtc_time_bcd(rtc_time_bcd),
     .slot_request_write(dataslot_requestwrite), .slot_id(dataslot_requestwrite_id),
@@ -541,3 +594,6 @@ cdi_pocket_system cdi (
 );
 
 endmodule
+`ifdef CDI_ENABLE_PAUSE_REGISTERS
+`undef CDI_ENABLE_PAUSE_REGISTERS
+`endif

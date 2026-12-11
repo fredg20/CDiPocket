@@ -1,6 +1,10 @@
 module dual_ad7528_attenuation (
     input clk,
     input enable,
+    input snapshot_write,
+    input [1:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
 
     // Connection to SLAVE GPIOs
     input datadac,  // Selects DAC A/B and is data for shift register
@@ -21,7 +25,7 @@ module dual_ad7528_attenuation (
     output bit signed [15:0] audio_right_out
 );
 
-    enum {
+    typedef enum bit [2:0] {
         CDIC_LEFT_A,
         CDIC_LEFT_B,
         MPEG_LEFT_A,
@@ -30,13 +34,16 @@ module dual_ad7528_attenuation (
         CDIC_RIGHT_B,
         MPEG_RIGHT_A,
         MPEG_RIGHT_B
-    } state;
+    } mix_state_t;
+    mix_state_t state;
 
     bit clkdac_q;
     // Implements 7512, a 74HC164
     // Data is shifted in Q0 and continues to Q7
     bit [7:0] shiftreg;
-    always_ff @(posedge clk) if (enable) begin
+    always_ff @(posedge clk) if (snapshot_write && !enable && snapshot_addr == 2'd0) begin
+        {clkdac_q, shiftreg} <= snapshot_data_in[10:2];
+    end else if (enable) begin
         clkdac_q <= clkdac;
 
         if (!clkdac_q && clkdac) begin
@@ -67,7 +74,13 @@ module dual_ad7528_attenuation (
     // We are losing a little bit of resolution with this...
     wire [7:0] scaled_shiftreg = shiftreg * 9 / 16;
 
-    always_ff @(posedge clk) if (enable) begin
+    always_ff @(posedge clk) if (snapshot_write && !enable) begin
+        case (snapshot_addr)
+            2'd0: {csdac1n_q, csdac2n_q} <= snapshot_data_in[1:0];
+            2'd1: {factor_left_a, factor_left_b, factor_right_a, factor_right_b} <= snapshot_data_in;
+            default: ;
+        endcase
+    end else if (enable) begin
         csdac1n_q <= csdac1n;
         csdac2n_q <= csdac2n;
 
@@ -101,6 +114,15 @@ module dual_ad7528_attenuation (
     bit signed  [15:0] mul_a;  /* 16 bit sample */
     bit signed  [ 8:0] mul_b;  /* 9 bit factor */
     wire signed [25:0] mul_out = mul_a * mul_b;  /* 9 + 16 = 25 bit product */
+
+    always_comb begin
+        case (snapshot_addr)
+            2'd0: snapshot_data_out = {21'd0, clkdac_q, shiftreg, csdac1n_q, csdac2n_q};
+            2'd1: snapshot_data_out = {factor_left_a, factor_left_b, factor_right_a, factor_right_b};
+            2'd2: snapshot_data_out = {3'd0, state, temp};
+            2'd3: snapshot_data_out = {audio_left_out, audio_right_out};
+        endcase
+    end
 
     always_comb begin
         case (state)
@@ -147,7 +169,16 @@ module dual_ad7528_attenuation (
     // hardware. This configuration shall establish the order which
     // one would expect from an Audio CD which is also consistent
     // with the panning of Zelda's Adventure
-    always_ff @(posedge clk) if (enable) begin
+    always_ff @(posedge clk) if (snapshot_write && !enable) begin
+        case (snapshot_addr)
+            2'd2: begin
+                state <= mix_state_t'(snapshot_data_in[28:26]);
+                temp <= snapshot_data_in[25:0];
+            end
+            2'd3: {audio_left_out, audio_right_out} <= snapshot_data_in;
+            default: ;
+        endcase
+    end else if (enable) begin
         case (state)
             CDIC_LEFT_A: begin
                 audio_left_out <= temp_clipped[23:8];

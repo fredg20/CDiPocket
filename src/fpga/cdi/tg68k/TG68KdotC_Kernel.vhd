@@ -102,6 +102,7 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.std_logic_unsigned.all;
+use ieee.numeric_std.all;
 use work.TG68K_Pack.all;
 
 entity TG68KdotC_Kernel is
@@ -141,7 +142,12 @@ entity TG68KdotC_Kernel is
 		skipFetch				: out std_logic;
 		regin_out				: out std_logic_vector(31 downto 0);
 		CACR_out					: out std_logic_vector( 3 downto 0);
-		VBR_out					: out std_logic_vector(31 downto 0)
+		VBR_out					: out std_logic_vector(31 downto 0);
+		snapshot_hold     : in std_logic := '0';
+		snapshot_write    : in std_logic := '0';
+		snapshot_addr     : in std_logic_vector(5 downto 0) := (others => '0');
+		snapshot_data_in  : in std_logic_vector(31 downto 0) := (others => '0');
+		snapshot_data_out : out std_logic_vector(31 downto 0)
 		);
 end TG68KdotC_Kernel;
 
@@ -370,7 +376,70 @@ architecture logic of TG68KdotC_Kernel is
 	
 
 
+	-- Saved words use the CD-i file's 32-bit word order. Snapshot hold is
+	-- only accepted after the bus owner has stopped the CPU clock enable.
+	signal snapshot_active, snapshot_wren : std_logic;
+	signal snapshot_index : natural range 0 to 63;
+	signal snapshot_words : tg68k_words(0 to TG68K_KERNEL_WORDS - 1);
+	signal alu_snapshot_word : tg68k_word;
+	signal snapshot_exec : std_logic_vector(lastOpcBit downto 0);
+	signal fc_register : std_logic_vector(2 downto 0);
+
 BEGIN  
+
+	FC <= fc_register;
+	snapshot_active <= snapshot_hold and nReset and not clkena_in;
+	snapshot_wren <= snapshot_active and snapshot_write;
+	snapshot_index <= to_integer(unsigned(snapshot_addr));
+	snapshot_exec <= to_stdlogicvector(exec);
+	snapshot_data_out <= snapshot_words(snapshot_index) when snapshot_index < TG68K_KERNEL_WORDS
+	                     else alu_snapshot_word;
+
+	snapshot_regfile: for index in regfile'range generate
+		snapshot_words(index) <= regfile(index);
+	end generate;
+	snapshot_words(16) <= USP;
+	snapshot_words(17) <= TG68_PC;
+	snapshot_words(18) <= tmp_TG68_PC;
+	snapshot_words(19) <= exe_pc;
+	snapshot_words(20) <= last_opc_pc;
+	snapshot_words(21) <= last_data_read;
+	snapshot_words(22) <= last_data_in;
+	snapshot_words(23) <= ea_data;
+	snapshot_words(24) <= data_write_tmp;
+	snapshot_words(25) <= memaddr;
+	snapshot_words(26) <= memaddr_delta_rega;
+	snapshot_words(27) <= memaddr_delta_regb;
+	snapshot_words(28) <= exe_opcode & opcode;
+	snapshot_words(29) <= brief & sndOPC;
+	snapshot_words(30) <= "00000000" & bf_ext_in & last_opc_read;
+	snapshot_words(31) <= "0000000000000" & exe_datatype & rot_bits & rot_cnt & to_stdulogic(nextpass) &
+		to_stdulogic(exec_write_back) & to_stdulogic(Suppress_Base) & to_stdulogic(writePCbig) &
+		to_stdulogic(execOPC) & to_stdulogic(TG68_PC_word) & to_stdulogic(endOPC) & to_stdulogic(decodeOPC) &
+		to_stdulogic(stop);
+	snapshot_words(32) <= "0000000000" & oddout & wbmemmask & memread & memmask & fc_register(1 downto 0) &
+		addrvalue & state;
+	snapshot_words(33) <= "00000000" & trap_SR & IPL_vec & rIPL_nr & make_berr & to_stdulogic(trap_berr) &
+		to_stdulogic(trap_trace) & to_stdulogic(interrupt) & to_stdulogic(trap_interrupt);
+	snapshot_words(34) <= trap_vector;
+	snapshot_words(35) <= "00000000000000000000" & make_trace & FlagsSR & preSVmode & SVmode &
+		fc_register(2);
+	snapshot_words(36) <= "0000000000000000000000" & to_stdulogic(movem_actiond) & to_stdulogic(trapd) &
+		std_logic_vector(to_unsigned(micro_states'pos(micro_state), 8));
+	snapshot_words(37) <= snapshot_exec(31 downto 0);
+	snapshot_words(38) <= snapshot_exec(63 downto 32);
+	snapshot_words(39) <= "00000" & exec_tas & PCbase & snapshot_exec(88 downto 64);
+	snapshot_words(40) <= "000000000000000000000000000" & Reset & syncReset;
+	snapshot_words(41) <= "0000000000000000000" & std_logic_vector(to_unsigned(RDindex_B, 4)) &
+		std_logic_vector(to_unsigned(RDindex_A, 4)) & WR_AReg & rf_source_addrd;
+	snapshot_words(42) <= "000000000000000000000000" & to_stdulogic(use_base) & to_stdulogic(exec_DIRECT) &
+		useStackframe2 & to_stdulogic(writePCnext) & to_stdulogic(Z_error) & to_stdulogic(use_direct_data) &
+		to_stdulogic(direct_data) & to_stdulogic(store_in_tmp);
+	snapshot_words(43) <= "00000000000000" & alu_bf_loffset & alu_bf_shift & alu_width;
+	snapshot_words(44) <= alu_bf_ffo_offset;
+	snapshot_words(45) <= VBR;
+	snapshot_words(46) <= "0000000000000000000000" & DFC & SFC & CACR;
+
 
 ALU: TG68K_ALU   
 	generic map(
@@ -420,7 +489,12 @@ ALU: TG68K_ALU
 		Flags => Flags,					 	--: buffer std_logic_vector(8 downto 0);
 		c_out => c_out,					 	--: buffer std_logic_vector(2 downto 0);
 		addsub_q => addsub_q,				--: buffer std_logic_vector(31 downto 0);
-		ALUout => ALUout						--: buffer std_logic_vector(31 downto 0)
+		ALUout => ALUout,
+		snapshot_hold => snapshot_active,
+		snapshot_write => snapshot_write,
+		snapshot_index => snapshot_index,
+		snapshot_data_in => snapshot_data_in,
+		snapshot_data_out => alu_snapshot_word
 	);
 
 	-- AMR - let the parent module know this is a longword access.  (Easy way to enable burst writes.)
@@ -465,6 +539,10 @@ ALU: TG68K_ALU
 				syncReset <= syncReset(2 downto 0)&'1';
 				Reset <= NOT syncReset(3);	
 			END IF;
+			if snapshot_wren = '1' and snapshot_index = 40 then
+				syncReset <= snapshot_data_in(3 downto 0);
+				Reset <= snapshot_data_in(4);
+			end if;
 		END IF;
 		IF rising_edge(clk) THEN
 			IF VBR_Stackframe=1 or (cpu(0)='1' and VBR_Stackframe=2) THEN
@@ -494,7 +572,7 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 					bf_ext_in <= last_data_in(31 downto 24);
 				END IF;
 			END IF;	
-			IF Reset='1' THEN
+			IF Reset = '1' AND snapshot_active = '0' THEN
 				last_data_read <= (OTHERS => '0');
 			ELSIF clkena_in='1' THEN
 				IF state="00" OR exec(update_ld)='1' THEN 
@@ -508,6 +586,17 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 				last_data_in <= last_data_in(15 downto 0)&data_in(15 downto 0);
 				
 			END IF;
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 21 =>
+						last_data_read <= snapshot_data_in(31 downto 0);
+					when 22 =>
+						last_data_in <= snapshot_data_in(31 downto 0);
+					when 30 =>
+						bf_ext_in <= snapshot_data_in(23 downto 16);
+					when others => null;
+				end case;
+			end if;
 		END IF;
 				long_start <= to_bit(NOT memmask(1));
 				long_done <= to_bit(NOT memread(1));
@@ -576,6 +665,20 @@ PROCESS (clk, regfile, RDindex_A, RDindex_B, exec)
 					USP <= reg_QA;
 				END IF;	
 			END IF;
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 0 to 15 =>
+						regfile(snapshot_index) <= snapshot_data_in;
+					when 16 =>
+						USP <= snapshot_data_in(31 downto 0);
+					when 41 =>
+						rf_source_addrd <= snapshot_data_in(3 downto 0);
+						WR_AReg <= snapshot_data_in(4);
+						RDindex_A <= to_integer(unsigned(snapshot_data_in(8 downto 5)));
+						RDindex_B <= to_integer(unsigned(snapshot_data_in(12 downto 9)));
+					when others => null;
+				end case;
+			end if;
 		END IF;
 	END PROCESS;
 
@@ -746,7 +849,7 @@ PROCESS (OP2out, reg_QB, exe_opcode, exe_datatype, execOPC, exec, use_direct_dat
 PROCESS (clk)
 	BEGIN
      	IF rising_edge(clk) THEN
-			IF Reset = '1' THEN
+			IF Reset = '1' AND snapshot_active = '0' THEN
 				store_in_tmp <='0';
 				direct_data <= '0';
 				use_direct_data <= '0';
@@ -846,6 +949,23 @@ PROCESS (clk)
 					data_write_tmp <= OP2out;
 				END IF;
 			END IF;	
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 23 =>
+						ea_data <= snapshot_data_in(31 downto 0);
+					when 24 =>
+						data_write_tmp <= snapshot_data_in(31 downto 0);
+					when 42 =>
+						store_in_tmp <= to_bit(snapshot_data_in(0));
+						direct_data <= to_bit(snapshot_data_in(1));
+						use_direct_data <= to_bit(snapshot_data_in(2));
+						Z_error <= to_bit(snapshot_data_in(3));
+						writePCnext <= to_bit(snapshot_data_in(4));
+						useStackframe2 <= snapshot_data_in(5);
+						exec_DIRECT <= to_bit(snapshot_data_in(6));
+					when others => null;
+				end case;
+			end if;
 		END IF;	
 	END PROCESS;
 	
@@ -918,6 +1038,9 @@ PROCESS (clk, setdisp, memaddr_a, briefdata, memaddr_delta, setdispbyte, datatyp
 					trap_vector(9 downto 0) <= IPL_vec & "00";      --TH
 				END IF;	
 			END IF;
+			if snapshot_wren = '1' and snapshot_index = 34 then
+				trap_vector <= snapshot_data_in(31 downto 0);
+			end if;
 		END IF;
 		IF use_VBR_Stackframe='1' THEN
 			trap_vector_vbr <= trap_vector+VBR;
@@ -987,6 +1110,21 @@ PROCESS (clk, setdisp, memaddr_a, briefdata, memaddr_delta, setdispbyte, datatyp
 						memaddr <= addr;
 					END IF;
 			END IF;
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 18 =>
+						tmp_TG68_PC <= snapshot_data_in(31 downto 0);
+					when 25 =>
+						memaddr <= snapshot_data_in(31 downto 0);
+					when 26 =>
+						memaddr_delta_rega <= snapshot_data_in(31 downto 0);
+					when 27 =>
+						memaddr_delta_regb <= snapshot_data_in(31 downto 0);
+					when 42 =>
+						use_base <= to_bit(snapshot_data_in(7));
+					when others => null;
+				end case;
+			end if;
 		END IF;
 
 		memaddr_delta <= memaddr_delta_rega + memaddr_delta_regb;
@@ -1062,7 +1200,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 		
 		IPL_nr <= NOT IPL;
 		IF rising_edge(clk) THEN
-			IF Reset = '1' THEN
+			IF Reset = '1' AND snapshot_active = '0' THEN
 				state <= "01";
 				addrvalue <= '0';
 				opcode <= X"2E79"; 					--move $0,a7
@@ -1163,10 +1301,10 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						alu_bf_ffo_offset <= bf_full_offset+bf_width+1;
 					END IF;
 					memread <= "1111";
-					FC(1) <= NOT setstate(1) OR (PCbase AND NOT setstate(0));
-					FC(0) <= setstate(1) AND (NOT PCbase OR setstate(0));
+					fc_register(1) <= NOT setstate(1) OR (PCbase AND NOT setstate(0));
+					fc_register(0) <= setstate(1) AND (NOT PCbase OR setstate(0));
 					IF interrupt='1' THEN
-						FC(1 downto 0) <= "11";
+						fc_register(1 downto 0) <= "11";
 					END IF;	
 					
 					IF state="11" THEN
@@ -1180,7 +1318,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						addrvalue <= '0';
 					ELSIF execOPC='1' AND exec_write_back='1' THEN
 						state <= "11";
-						FC(1 downto 0) <= "01";
+						fc_register(1 downto 0) <= "01";
 						memmask <= wbmemmask;
 						addrvalue <= '0';
 					ELSE	
@@ -1260,10 +1398,64 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					END IF;
 				END IF;	
 			END IF;	
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 17 =>
+						TG68_PC <= snapshot_data_in(31 downto 0);
+					when 19 =>
+						exe_pc <= snapshot_data_in(31 downto 0);
+					when 20 =>
+						last_opc_pc <= snapshot_data_in(31 downto 0);
+					when 28 =>
+						opcode <= snapshot_data_in(15 downto 0);
+						exe_opcode <= snapshot_data_in(31 downto 16);
+					when 29 =>
+						brief <= snapshot_data_in(31 downto 16);
+					when 30 =>
+						last_opc_read <= snapshot_data_in(15 downto 0);
+					when 31 =>
+						stop <= to_bit(snapshot_data_in(0));
+						decodeOPC <= to_bit(snapshot_data_in(1));
+						endOPC <= to_bit(snapshot_data_in(2));
+						TG68_PC_word <= to_bit(snapshot_data_in(3));
+						execOPC <= to_bit(snapshot_data_in(4));
+						writePCbig <= to_bit(snapshot_data_in(5));
+						Suppress_Base <= to_bit(snapshot_data_in(6));
+						exec_write_back <= to_bit(snapshot_data_in(7));
+						nextpass <= to_bit(snapshot_data_in(8));
+						rot_cnt <= snapshot_data_in(14 downto 9);
+						rot_bits <= snapshot_data_in(16 downto 15);
+						exe_datatype <= snapshot_data_in(18 downto 17);
+					when 32 =>
+						state <= snapshot_data_in(1 downto 0);
+						addrvalue <= snapshot_data_in(2);
+						fc_register(1 downto 0) <= snapshot_data_in(4 downto 3);
+						memmask <= snapshot_data_in(10 downto 5);
+						memread <= snapshot_data_in(14 downto 11);
+						wbmemmask <= snapshot_data_in(20 downto 15);
+						oddout <= snapshot_data_in(21);
+					when 33 =>
+						trap_interrupt <= to_bit(snapshot_data_in(0));
+						interrupt <= to_bit(snapshot_data_in(1));
+						trap_trace <= to_bit(snapshot_data_in(2));
+						trap_berr <= to_bit(snapshot_data_in(3));
+						make_berr <= snapshot_data_in(4);
+						rIPL_nr <= snapshot_data_in(7 downto 5);
+						IPL_vec <= snapshot_data_in(15 downto 8);
+						trap_SR <= snapshot_data_in(23 downto 16);
+					when 43 =>
+						alu_width <= snapshot_data_in(5 downto 0);
+						alu_bf_shift <= snapshot_data_in(11 downto 6);
+						alu_bf_loffset <= snapshot_data_in(17 downto 12);
+					when 44 =>
+						alu_bf_ffo_offset <= snapshot_data_in(31 downto 0);
+					when others => null;
+				end case;
+			end if;
 		END IF;	
 	
 		IF rising_edge(clk) THEN
-			IF Reset = '1' THEN
+			IF Reset = '1' AND snapshot_active = '0' THEN
 				PCbase <= '1';
 			ELSIF clkena_lw='1' THEN
 				PCbase <= set_PCbase OR PCbase;
@@ -1285,6 +1477,19 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 				END IF;	
 				exec(get_2ndOPC) <= set(get_2ndOPC) OR setopcode;
 			END IF;	
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 37 =>
+						exec(31 downto 0) <= to_bitvector(snapshot_data_in(31 downto 0));
+					when 38 =>
+						exec(63 downto 32) <= to_bitvector(snapshot_data_in(31 downto 0));
+					when 39 =>
+						exec(88 downto 64) <= to_bitvector(snapshot_data_in(24 downto 0));
+						PCbase <= snapshot_data_in(25);
+						exec_tas <= snapshot_data_in(26);
+					when others => null;
+				end case;
+			end if;
 		END IF;	
 	END PROCESS;
 	
@@ -1373,8 +1578,8 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 		END IF;	
 		
 		IF rising_edge(clk) THEN
-			IF Reset='1' THEN
-				FC(2) <= '1';
+			IF Reset = '1' AND snapshot_active = '0' THEN
+				fc_register(2) <= '1';
 				SVmode <= '1';
 				preSVmode <= '1';
 				FlagsSR <= "00100111";
@@ -1395,7 +1600,7 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				IF set(changeMode)='1' THEN
 					preSVmode <= NOT preSVmode;
 					FlagsSR(5) <= NOT preSVmode;
-					FC(2) <= NOT preSVmode;
+					fc_register(2) <= NOT preSVmode;
 				END IF;
 				IF micro_state=trap3 THEN
 					FlagsSR(7) <= '0';
@@ -1411,12 +1616,12 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				END IF;	
 				IF exec(to_SR)='1' THEN
 					FlagsSR(7 downto 0) <= SRin;	--SR
-					FC(2) <= SRin(5);
+					fc_register(2) <= SRin(5);
 				ELSIF exec(update_FC)='1' THEN
-					FC(2) <= FlagsSR(5);
+					fc_register(2) <= FlagsSR(5);
 				END IF;
 				IF interrupt='1' THEN
-					FC(2) <= '1';
+					fc_register(2) <= '1';
 				END IF;	
 				IF cpu(1)='0' THEN
 					FlagsSR(4) <= '0';
@@ -1424,6 +1629,13 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				END IF;
 				FlagsSR(3) <= '0';
 			END IF;
+			if snapshot_wren = '1' and snapshot_index = 35 then
+				fc_register(2) <= snapshot_data_in(0);
+				SVmode <= snapshot_data_in(1);
+				preSVmode <= snapshot_data_in(2);
+				FlagsSR <= snapshot_data_in(10 downto 3);
+				make_trace <= snapshot_data_in(11);
+			end if;
 		END IF;	
 	END PROCESS;
 
@@ -3257,12 +3469,18 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 -- execute microcode
 -----------------------------------------------------------------------------
 		IF rising_edge(clk) THEN
-	        IF Reset='1' THEN
+	        IF Reset = '1' AND snapshot_active = '0' THEN
 				micro_state <= ld_nn;
 			ELSIF clkena_lw='1' THEN
 				trapd <= trapmake;
 				micro_state <= next_micro_state;
 			END IF;
+			if snapshot_wren = '1' and snapshot_index = 36 then
+				if unsigned(snapshot_data_in(7 downto 0)) <= micro_states'pos(micro_states'high) then
+					micro_state <= micro_states'val(to_integer(unsigned(snapshot_data_in(7 downto 0))));
+				end if;
+				trapd <= to_bit(snapshot_data_in(8));
+			end if;
 		END IF;
 
 			CASE micro_state IS
@@ -4050,7 +4268,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
   begin
 	-- all other hexa codes should give illegal isntruction exception
 	if rising_edge(clk) then
-	  if Reset = '1' then
+	  IF Reset = '1' AND snapshot_active = '0' THEN
 		VBR <= (others => '0');
 		CACR <= (others => '0');
 	  elsif clkena_lw = '1' and exec(movec_wr) = '1' then
@@ -4066,6 +4284,17 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		  when others => NULL;
 		end case;
 	  end if;
+		if snapshot_wren = '1' then
+			case snapshot_index is
+				when 45 =>
+					VBR <= snapshot_data_in(31 downto 0);
+				when 46 =>
+					CACR <= snapshot_data_in(3 downto 0);
+					SFC <= snapshot_data_in(6 downto 4);
+					DFC <= snapshot_data_in(9 downto 7);
+				when others => null;
+			end case;
+		end if;
 	end if;
 
 	movec_data <= (others => '0');
@@ -4150,6 +4379,15 @@ PROCESS (clk)
 					END CASE;
 				END IF;
 			END IF;
+			if snapshot_wren = '1' then
+				case snapshot_index is
+					when 29 =>
+						sndOPC <= snapshot_data_in(15 downto 0);
+					when 36 =>
+						movem_actiond <= to_bit(snapshot_data_in(9));
+					when others => null;
+				end case;
+			end if;
 		END IF;
 	END PROCESS;
 	

@@ -69,6 +69,7 @@ input   wire            savestate_start_ok,     // assert continuously when done
 input   wire            savestate_start_err,    // assert continuously on error, and clear when new process is started
 
 output  reg             savestate_load,
+output  wire            savestate_load_query,
 input   wire            savestate_load_ack,
 input   wire            savestate_load_busy,
 input   wire            savestate_load_ok,
@@ -155,6 +156,7 @@ localparam  [3:0]   ST_DONE_OK      = 'd13;
 localparam  [3:0]   ST_DONE_CODE    = 'd14;
 localparam  [3:0]   ST_DONE_ERR     = 'd15;
     reg     [3:0]   hstate;
+assign savestate_load_query = hstate == ST_PARSE && host_cmd == 16'h00A4 && !host_20[0];
     
 // target
     

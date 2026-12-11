@@ -14,6 +14,10 @@ module ica_dca_ctrl (
     input clk,
     input enable,
     input reset,
+    input snapshot_write,
+    input [2:0] snapshot_addr,
+    input [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     output bit [21:0] address,
     output bit as,
     input [15:0] din,
@@ -52,7 +56,7 @@ module ica_dca_ctrl (
 
     bit [3:0] stall_cnt;
 
-    enum bit [3:0] {
+    typedef enum bit [3:0] {
         IDLE,
         ICA_READ0,
         ICA_READ1,
@@ -63,7 +67,8 @@ module ica_dca_ctrl (
         DCA_READ1,
         DCA_READ2,
         DCA_READ3
-    } state;
+    } list_state_t;
+    list_state_t state;
 
 `ifdef VERILATOR
     string unit_name;
@@ -93,6 +98,20 @@ module ica_dca_ctrl (
     // We need to ignore the second instruction of the first and last burst to
     // fix this. Also we need one additional burst
     bit dca_misaligned;
+
+    always_comb begin
+        case (snapshot_addr)
+            0: snapshot_data_out = {10'd0, ica_pointer};
+            1: snapshot_data_out = {10'd0, dca_pointer};
+            2: snapshot_data_out = {10'd0, next_line_dca_pointer};
+            3: snapshot_data_out = instruction;
+            4: snapshot_data_out = {5'd0, as, state, address};
+            5: snapshot_data_out = {13'd0, irq, dca_misaligned, execute_instruction, dca_active, ica_ended,
+                                    stall_cnt, dca_burst_cnt, disp_params.strobe, disp_params.cm,
+                                    disp_params.mf, disp_params.ft};
+            default: snapshot_data_out = 0;
+        endcase
+    end
 
     always_ff @(posedge clk) if (enable) begin
         irq <= 0;
@@ -306,5 +325,24 @@ module ica_dca_ctrl (
                 endcase
             end
         end
+    end else if (snapshot_write) begin
+        case (snapshot_addr)
+            0: ica_pointer <= snapshot_data_in[21:0];
+            1: dca_pointer <= snapshot_data_in[21:0];
+            2: next_line_dca_pointer <= snapshot_data_in[21:0];
+            3: instruction <= snapshot_data_in;
+            4: begin
+                address <= snapshot_data_in[21:0];
+                state <= list_state_t'(snapshot_data_in[25:22]);
+                as <= snapshot_data_in[26];
+            end
+            5: begin
+                disp_params.ft <= file_type_e'(snapshot_data_in[1:0]);
+                disp_params.mf <= mosaic_factor_e'(snapshot_data_in[3:2]);
+                {irq, dca_misaligned, execute_instruction, dca_active, ica_ended,
+                 stall_cnt, dca_burst_cnt, disp_params.strobe, disp_params.cm} <= snapshot_data_in[18:4];
+            end
+            default: ;
+        endcase
     end
 endmodule

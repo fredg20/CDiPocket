@@ -63,6 +63,7 @@ module cdi_pocket_savestate_sdram_tb;
     cdi_savestate_pause pause_control (
         .clk, .reset, .pause_request, .pause_clients, .cpu_quiet, .cdic_quiet,
         .pause_media, .media_quiet, .cdic_sector_quiet,
+        .pause_phase(), .phase_ready(1'b1), .phase_running(1'b1),
         .pause_av, .av_quiet, .memory_busy(busy), .live_memory_request,
         .refresh_due, .snapshot_owner, .snapshot_ready, .snapshot_refresh
     );

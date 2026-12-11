@@ -9,6 +9,13 @@ module cdi_pocket_savestate_scc68070_tb;
     bit clk, reset = 1, pause_request, av_quiet;
     always #5 clk = !clk;
 
+    localparam SNAPSHOT_WORDS = 70;
+    bit snapshot_hold, snapshot_write, snapshot_fixture;
+    bit [6:0] snapshot_addr;
+    bit [31:0] snapshot_data_in;
+    wire [31:0] snapshot_data_out;
+    wire serial_tx;
+
     wire pause_clients, pause_media, pause_av, snapshot_ready;
     wire cpu_quiet, dma_quiet, command_quiet, sector_quiet;
     wire cdic_ack, req, ack, rdy, dtc, done;
@@ -19,6 +26,10 @@ module cdi_pocket_savestate_scc68070_tb;
     bit [2:0] memory_wait;
     bit [23:1] memory_address;
     bit [15:0] ram_word;
+    bit restore_memory;
+    bit [23:1] saved_memory_address;
+    bit [15:0] saved_ram_word;
+    int saved_writes, saved_dma_words;
     wire bus_ack = cdic_selected ? cdic_ack : memory_wait == 1;
     wire [15:0] memory_data = read_memory(memory_address);
 
@@ -26,6 +37,7 @@ module cdi_pocket_savestate_scc68070_tb;
         .clk, .reset, .pause_request, .pause_clients, .cpu_quiet,
         .cdic_quiet(dma_quiet && command_quiet), .pause_media,
         .media_quiet(pause_media), .cdic_sector_quiet(sector_quiet),
+        .pause_phase(), .phase_ready(1'b1), .phase_running(1'b1),
         .pause_av, .av_quiet, .memory_busy(memory_wait != 0), .live_memory_request(as),
         .refresh_due(1'b0), .snapshot_owner(), .snapshot_ready, .snapshot_refresh()
     );
@@ -35,18 +47,21 @@ module cdi_pocket_savestate_scc68070_tb;
     assign serial_rx.data = 0;
     scc68070 processor (
         .clk, .reset, .pause_request(pause_clients), .pause_quiet(cpu_quiet), .peripheral_step(!av_quiet),
-        .audio_prefetch_reset(1'b0), .audio_prefetch_room(1'b0),
+        .snapshot_hold, .snapshot_write, .snapshot_addr, .snapshot_data_in, .snapshot_data_out,
+        .audio_prefetch_reset(1'b1), .audio_prefetch_room(1'b0),
         .audio_dma_request(1'b0), .audio_dma_done(1'b0),
         .write_strobe, .as, .lds, .uds, .bus_ack, .bus_err(1'b0),
         .data_in(cdic_selected ? cdic_data : memory_data), .data_out(cpu_data), .addr,
         .int1(1'b0), .int2(1'b0), .in2(1'b0), .in4(1'b0), .in5(1'b0),
         .iack2(), .iack4(), .iack5(), .av(1'b0),
         .req1(req), .req2(1'b0), .ack1(ack), .ack2(), .rdy, .dtc,
-        .done_in(1'b0), .done_out(done), .uart_tx(), .uart_rx(1'b1),
+        .done_in(1'b0), .done_out(done), .uart_tx(serial_tx), .uart_rx(snapshot_fixture ? serial_tx : 1'b1),
         .bypass_uart_rx(serial_rx), .bypass_uart_rts(), .debug_uart_fake_space(1'b0)
     );
     cdic controller (
         .clk, .reset, .av_step(1'b1), .address(addr), .din(ack ? memory_data : cpu_data), .dout(cdic_data),
+        .snapshot_hold(1'b0), .snapshot_write(1'b0), .snapshot_addr(14'd0),
+        .snapshot_data_in(32'd0), .snapshot_data_out(),
         .uds, .lds, .write_strobe, .cs(cdic_selected), .bus_ack(cdic_ack),
         .intreq(), .intack(1'b0), .req, .ack, .rdy, .dtc, .done_in(done), .done_out(),
         .dma_quiet, .command_quiet, .sector_quiet,
@@ -77,14 +92,55 @@ module cdi_pocket_savestate_scc68070_tb;
             24'h000122: return 16'h8040;
             24'h000124: return 16'h0030;
             24'h000126: return 16'h3ff8;
-            24'h000128: return 16'h7003;
-            24'h00012a: return 16'h3238;
+            24'h000128: return snapshot_fixture ? 16'h4ef8 : 16'h7003;
+            24'h00012a: return snapshot_fixture ? 16'h0180 : 16'h3238;
             24'h00012c: return 16'h2000;
             24'h00012e: return 16'h5241;
             24'h000130: return 16'h31c1;
             24'h000132: return 16'h2000;
             24'h000134: return 16'h5280;
             24'h000136: return 16'h60f2;
+            // Configure loopback UART, raise a timer interrupt, and prepare the
+            // next SCC68070 DMA. The CDIC request waits for the first received byte.
+            24'h000180, 24'h000188, 24'h000190, 24'h000198, 24'h0001a0,
+            24'h0001a8, 24'h0001b0, 24'h0001b8, 24'h0001c0, 24'h0001c8, 24'h0001dc: return 16'h33fc;
+            24'h000182: return 16'h0013;
+            24'h00018a: return 16'h0005;
+            24'h000192: return 16'h00a5;
+            24'h00019a: return 16'h003c;
+            24'h0001a2: return 16'hffc0;
+            24'h0001aa: return 16'hfffe;
+            24'h0001b2: return 16'h0003;
+            24'h0001ba: return 16'h0002;
+            24'h0001c2: return 16'h2002;
+            24'h0001ca: return 16'h0080;
+            24'h000184, 24'h00018c, 24'h000194, 24'h00019c, 24'h0001a4,
+            24'h0001ac, 24'h0001b4, 24'h0001bc, 24'h0001c4, 24'h0001cc, 24'h0001d2: return 16'h8000;
+            24'h000186: return 16'h2010;
+            24'h00018e: return 16'h2016;
+            24'h000196, 24'h00019e: return 16'h2018;
+            24'h0001a6: return 16'h2022;
+            24'h0001ae: return 16'h2024;
+            24'h0001b6: return 16'h2044;
+            24'h0001be: return 16'h400a;
+            24'h0001c6: return 16'h400e;
+            24'h0001ce: return 16'h4006;
+            24'h0001d0: return 16'h3639;
+            24'h0001d4: return 16'h2012;
+            24'h0001d6: return 16'h0803;
+            24'h0001d8: return 16'h0000;
+            24'h0001da: return 16'h67f4;
+            24'h0001de: return 16'h8044;
+            24'h0001e0: return 16'h0030;
+            24'h0001e2: return 16'h3ff8;
+            24'h0001e4: return 16'h7003;
+            24'h0001e6: return 16'h3238;
+            24'h0001e8: return 16'h2000;
+            24'h0001ea: return 16'h5241;
+            24'h0001ec: return 16'h31c1;
+            24'h0001ee: return 16'h2000;
+            24'h0001f0: return 16'h5280;
+            24'h0001f2: return 16'h60f2;
             24'h002000: return ram_word;
             24'h002002: return 16'h1357;
             24'h002004: return 16'h2468;
@@ -106,6 +162,11 @@ module cdi_pocket_savestate_scc68070_tb;
             completed <= 0;
             writes <= 0;
             dma_words <= 0;
+        end else if (restore_memory) begin
+            memory_address <= saved_memory_address;
+            ram_word <= saved_ram_word;
+            writes <= saved_writes;
+            dma_words <= saved_dma_words;
         end else begin
             if (memory_wait != 0) begin
                 if (!as || addr != memory_address)
@@ -137,6 +198,116 @@ module cdi_pocket_savestate_scc68070_tb;
         repeat (8) @(negedge clk);
         reset = 0;
         @(negedge clk);
+    endtask
+
+    typedef struct packed {
+        logic [31:0] pc;
+        logic [23:0] timer;
+        logic [2:0] ipl;
+        logic uart_tx;
+        logic uart_valid;
+        logic [7:0] uart_byte;
+        logic [1:0] dma_events;
+        logic [2:0] bus_flags;
+        logic [23:1] bus_address;
+        logic [15:0] bus_data;
+        logic [15:0] ram;
+    } resume_sample;
+    wire resume_sample sample = {
+        processor.exec_pc, processor.timer0, processor.timer0_internal_cnt, processor.ipl_q,
+        serial_tx, processor.uart_rx_data_valid, processor.uart_rx_data, dtc, done,
+        as, as && bus_ack, as && write_strobe, as ? addr : 23'd0,
+        as && bus_ack ? (write_strobe ? cpu_data : cdic_selected ? cdic_data : memory_data) : 16'd0, ram_word
+    };
+
+    task automatic release_snapshot;
+        snapshot_hold = 0;
+        pause_request = 0;
+        wait (!pause_av);
+        @(negedge clk);
+        av_quiet = 0;
+    endtask
+
+    task automatic check_restore;
+        localparam REPLAY_CYCLES = 5200;
+        logic [31:0] image[SNAPSHOT_WORDS];
+        resume_sample reference[REPLAY_CYCLES];
+        int received = 0;
+        snapshot_fixture = 1;
+        restart();
+        // Pause with the timer IRQ pending, a byte in flight in each UART,
+        // and a second byte queued in the emulated UART's holding register.
+        wait (processor.uart_tx_inst.bit_cnt == 3'd2 && processor.uart_rx_inst.bit_cnt == 3'd2 &&
+              processor.ipl_q == 3'd3 && processor.uart_transmit_holding_valid);
+        @(negedge clk);
+        pause_request = 1;
+        wait (pause_av);
+        @(negedge clk);
+        av_quiet = 1;
+        wait (snapshot_ready);
+        @(negedge clk);
+        snapshot_hold = 1;
+        saved_memory_address = memory_address;
+        saved_ram_word = ram_word;
+        saved_writes = writes;
+        saved_dma_words = dma_words;
+        for (int i = 0; i < SNAPSHOT_WORDS; i++) begin
+            snapshot_addr = 7'(i);
+            @(negedge clk);
+            image[i] = snapshot_data_out;
+        end
+        if (image[56][2:0] != 3 || !image[58][8] || !image[59][26] || image[57][31:16] != 16'hffc0 ||
+            image[61][2:0] != 3 || image[63][2:0] != 3 || image[64] != 32'h2002 ||
+            image[65][31:16] != 2 || saved_dma_words != 2)
+            $fatal(1, "Fixture missed pending IRQ, active UART or prepared DMA");
+        release_snapshot();
+        for (int i = 0; i < REPLAY_CYCLES; i++) begin
+            @(negedge clk);
+            reference[i] = sample;
+            if (processor.uart_rx_data_valid) begin
+                if (processor.uart_rx_data != (received == 0 ? 8'ha5 : 8'h3c))
+                    $fatal(1, "Unexpected loopback data");
+                received++;
+            end
+        end
+        if (received != 2 || dma_words != 4 || controller.mem.ram['h22] != 16'h1357 ||
+            controller.mem.ram['h23] != 16'h2468 || writes <= saved_writes)
+            $fatal(1, "Reference missed two UART bytes, the resumed DMA or the RAM loop");
+
+        // Cold start the SCC68070 and reestablish the bus interlock before restoring.
+        reset = 1;
+        pause_request = 1;
+        av_quiet = 1;
+        repeat (8) @(negedge clk);
+        reset = 0;
+        wait (snapshot_ready);
+        @(negedge clk);
+        snapshot_hold = 1;
+        snapshot_addr = 7'd57;
+        @(negedge clk);
+        if (snapshot_data_out == image[57]) $fatal(1, "Reset did not clear the captured timer");
+        snapshot_write = 1;
+        for (int i = 0; i < SNAPSHOT_WORDS; i++) begin
+            snapshot_addr = 7'(i);
+            snapshot_data_in = image[i];
+            @(negedge clk);
+        end
+        snapshot_write = 0;
+        restore_memory = 1;
+        @(negedge clk);
+        restore_memory = 0;
+        for (int i = 0; i < SNAPSHOT_WORDS; i++) begin
+            snapshot_addr = 7'(i);
+            @(negedge clk);
+            if (snapshot_data_out !== image[i]) $fatal(1, "Word %0d did not restore (%h != %h)", i, snapshot_data_out, image[i]);
+        end
+        release_snapshot();
+        for (int i = 0; i < REPLAY_CYCLES; i++) begin
+            @(negedge clk);
+            if (sample !== reference[i])
+                $fatal(1, "SCC68070 replay diverged at cycle %0d (%h != %h)", i, sample, reference[i]);
+        end
+        $display("PASS: restored SCC68070 and TG68K match %0d cycles through UART, timer IRQ and CDIC DMA", REPLAY_CYCLES);
     endtask
 
     initial begin
@@ -215,11 +386,12 @@ module cdi_pocket_savestate_scc68070_tb;
             end
         end
         $display("PASS: SCC68070 pauses timer and UART, drains DMA and reproduces %0d bus accesses", TRACE_LENGTH);
+        check_restore();
         $finish;
     end
 
     initial begin
-        #200000;
+        #300000;
         $fatal(1, "Timed out in the SCC68070 pause test");
     end
 endmodule

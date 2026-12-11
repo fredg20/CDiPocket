@@ -38,6 +38,11 @@ module mcd212 (
     input             pause_request,
     output bit        pause_quiet,
     output            video_step,
+    input             snapshot_hold,
+    input             snapshot_write,
+    input      [8:0]  snapshot_addr,
+    input      [31:0] snapshot_data_in,
+    output logic [31:0] snapshot_data_out,
     input      [23:1] cpu_address,
     input      [15:0] cpu_din,
     output bit [15:0] cpu_dout,
@@ -70,6 +75,7 @@ module mcd212 (
     output bit [15:0] sdram_din,
     input      [15:0] sdram_dout,
     input             sdram_busy,
+    input             sdram_aux_busy,
     output bit        sdram_burst,
     output bit        sdram_refresh,
     input             sdram_burstdata_valid,
@@ -83,6 +89,23 @@ module mcd212 (
 
 );
 
+    wire snapshot_access = snapshot_hold && pause_request && pause_quiet && !reset;
+    wire snapshot_store = snapshot_access && snapshot_write;
+    wire snapshot_palette = snapshot_access && snapshot_addr[8];
+    wire [3:0] snapshot_cursor_pair = 4'(snapshot_addr - 9'd25) << 1;
+    wire [2:0] snapshot_region_index = 3'(snapshot_addr - 9'd33);
+    wire snapshot_ica0 = snapshot_addr[8:3] == 6'd8;
+    wire snapshot_ica1 = snapshot_addr[8:3] == 6'd9;
+    wire snapshot_file0 = snapshot_addr[8:4] == 5'd5;
+    wire snapshot_file1 = snapshot_addr[8:4] == 5'd6;
+    wire snapshot_rle0 = snapshot_addr == 9'd112;
+    wire snapshot_rle1 = snapshot_addr == 9'd113;
+    wire snapshot_dyuv0 = snapshot_addr[8:3] == 6'd16;
+    wire snapshot_dyuv1 = snapshot_addr[8:3] == 6'd17;
+    wire [31:0] snapshot_ica0_data, snapshot_ica1_data, snapshot_file0_data, snapshot_file1_data;
+    wire [31:0] snapshot_rle0_data, snapshot_rle1_data, snapshot_dyuv0_data, snapshot_dyuv1_data;
+    rgb888_s clut_live0, clut_live1, parked_clut0, parked_clut1;
+
     // Memory Swapping according to chapter 3.4
     // of MCD212 datasheet.
     bit [3:0] early_rom_cnt = 0;
@@ -94,6 +117,11 @@ module mcd212 (
         end else if (cs && cpu_uds && cs_early_rom && cpu_bus_ack) begin
             early_rom_cnt <= early_rom_cnt + 1;
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            1: early_rom_cnt <= snapshot_data_in[3:0];
+            default: ;
+        endcase
     end
 
 
@@ -195,6 +223,7 @@ module mcd212 (
         if (sdram_busy) sdram_owner = sdram_owner_q;
         else sdram_owner = sdram_owner_next;
     end
+    assign sdram_refresh = !reset && sdram_owner == REFRESH;
 
     struct packed {
         bit [7:0] reserved3;
@@ -237,7 +266,6 @@ module mcd212 (
     always_comb begin
         cpu_dout = 0;
         sdram_burst = 0;
-        sdram_refresh = 0;
 
         // per default everything is acked but not SDRAM
         cpu_bus_ack = !cpu_sdram_access;
@@ -260,7 +288,6 @@ module mcd212 (
             case (sdram_owner)
                 REFRESH: begin
                     // keep reading the same address to force auto refresh
-                    sdram_refresh = 1;
                     sdram_rd = !sdram_busy;
                 end
                 ICA_DCA0: begin
@@ -377,6 +404,12 @@ module mcd212 (
 
             endcase
         end
+        // An auxiliary transfer stalls new requests without masquerading
+        // as a completed CPU or video transfer on sdram_busy.
+        if (sdram_aux_busy) begin
+            sdram_rd = 0;
+            sdram_wr = 0;
+        end
         // only the CPU writes to SDRAM
         sdram_din = cpu_din;
 
@@ -463,7 +496,7 @@ module mcd212 (
     wire [22:0] raster = {fake_parity, video_y, video_x};
     wire park = pause_request && !pause_quiet && mode_stable && vblank && vblank_ext &&
                 !sdram_busy && !sdram_busy_q && !sdram_burstdata_valid && !cpu_sdram_access;
-    wire resume = pause_quiet && !pause_request && raster == parked_raster;
+    wire resume = pause_quiet && !pause_request && mode_stable && raster == parked_raster;
     assign video_step = reset || (!park && (!pause_quiet || resume));
 
     always_ff @(posedge clk) begin
@@ -471,6 +504,15 @@ module mcd212 (
         else if (park) begin
             pause_quiet <= 1;
             parked_raster <= raster;
+            parked_clut0 <= clut_live0;
+            parked_clut1 <= clut_live1;
+        end else if (snapshot_store) begin
+            case (snapshot_addr)
+                0: parked_raster <= snapshot_data_in[22:0];
+                11: parked_clut0 <= snapshot_data_in[23:0];
+                12: parked_clut1 <= snapshot_data_in[23:0];
+                default: ;
+            endcase
         end
     end
 
@@ -486,6 +528,15 @@ module mcd212 (
             vblank_latched <= 0;
             new_frame <= 1;
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            1: begin
+                new_frame <= snapshot_data_in[4];
+                vblank_latched <= snapshot_data_in[5];
+                vblank_q <= snapshot_data_in[6];
+            end
+            default: ;
+        endcase
     end
 
     // we should have 8-9 refresh cycles per horizontal line
@@ -641,6 +692,21 @@ module mcd212 (
             if (ica0_irq) status_register2.it1 <= 1;
             if (ica1_irq) status_register2.it2 <= 1;
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            2: begin
+                command_register_dcr1 <= snapshot_data_in[15:0];
+                command_register_dcr2 <= snapshot_data_in[31:16];
+            end
+            3: begin
+                display_decoder_register_ddr1 <= snapshot_data_in[9:0];
+                display_decoder_register_ddr2 <= snapshot_data_in[19:10];
+                control_register_crsr1w <= snapshot_data_in[21:20];
+                control_register_crsr2w <= snapshot_data_in[22];
+            end
+            4: status_register2 <= snapshot_data_in[15:0];
+            default: ;
+        endcase
     end
 
 
@@ -653,8 +719,11 @@ module mcd212 (
 
     region_entry region_control[8];
 
-    rgb888_s clut_out0;
-    rgb888_s clut_out1;
+    // Port A can transfer palette words during the pause. The renderer uses
+    // its saved output latch for the first cycle at the restored raster.
+    rgb888_s clut_out0, clut_out1;
+    assign clut_out0 = pause_quiet ? parked_clut0 : clut_live0;
+    assign clut_out1 = pause_quiet ? parked_clut1 : clut_live1;
 
     rgb888_s clut_wr_data0;
     rgb888_s clut_wr_data1;
@@ -669,14 +738,18 @@ module mcd212 (
     clut_dual_port_memory clutmem (
         .clk(clk),
         .enable(video_step),
+        .snapshot_select(snapshot_palette),
+        .snapshot_write(snapshot_write),
+        .snapshot_addr(snapshot_addr[7:0]),
+        .snapshot_data(snapshot_data_in[23:0]),
         .data_a(clut_wr_data0),
         .addr_a(clut_addr0),
         .we_a(clut_we0),
-        .q_a(clut_out0),
+        .q_a(clut_live0),
         .data_b(clut_wr_data1),
         .addr_b(clut_addr1),
         .we_b(clut_we1),
-        .q_b(clut_out1)
+        .q_b(clut_live1)
     );
 
     rgb666_s trans_color_plane_a;
@@ -709,6 +782,10 @@ module mcd212 (
     ) ica0 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_ica0),
+        .snapshot_addr(snapshot_addr[2:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_ica0_data),
         .reset(new_frame || reset || !command_register_dcr1.ic1),
         .address(ica0_adr),
         .as(ica0_as),
@@ -734,6 +811,10 @@ module mcd212 (
     ) ica1 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_ica1),
+        .snapshot_addr(snapshot_addr[2:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_ica1_data),
         .reset(new_frame || reset || !command_register_dcr2.ic2),
         .address(ica1_adr),
         .as(ica1_as),
@@ -771,6 +852,10 @@ module mcd212 (
     ) file0 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_file0),
+        .snapshot_addr(snapshot_addr[3:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_file0_data),
         .reset(new_frame || reset || !command_register_dcr1.ic1),
         .st(control_register_crsr1w.st),
         .hsync(hsync),
@@ -793,6 +878,10 @@ module mcd212 (
     ) file1 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_file1),
+        .snapshot_addr(snapshot_addr[3:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_file1_data),
         .reset(new_frame || reset || !command_register_dcr2.ic2),
         .st(control_register_crsr1w.st),
         .hsync(hsync),
@@ -832,6 +921,9 @@ module mcd212 (
     clut_rle rle0 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_rle0),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_rle0_data),
         .reset(vblank || reset || ica0_reload_vsr),
         .st(control_register_crsr1w.st),
         .src(rle0_in),
@@ -843,6 +935,9 @@ module mcd212 (
     clut_rle rle1 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_rle1),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_rle1_data),
         .reset(vblank || reset || ica1_reload_vsr),
         .st(control_register_crsr1w.st),
         .src(rle1_in),
@@ -864,6 +959,10 @@ module mcd212 (
     delta_yuv_decoder dyuv0 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_dyuv0),
+        .snapshot_addr(snapshot_addr[2:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_dyuv0_data),
         .reset(reset || ica0_reload_vsr || vblank || hsync),
         .st(control_register_crsr1w.st),
         .absolute_start_yuv(dyuv0_abs_start),
@@ -876,6 +975,10 @@ module mcd212 (
     delta_yuv_decoder dyuv1 (
         .clk,
         .enable(video_step),
+        .snapshot_write(snapshot_store && snapshot_dyuv1),
+        .snapshot_addr(snapshot_addr[2:0]),
+        .snapshot_data_in,
+        .snapshot_data_out(snapshot_dyuv1_data),
         .reset(reset || ica1_reload_vsr || vblank || hsync),
         .st(control_register_crsr1w.st),
         .absolute_start_yuv(dyuv1_abs_start),
@@ -981,6 +1084,25 @@ module mcd212 (
                     synchronized_pixel1[2:0]
                 };
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            5: begin
+                rgb555 <= snapshot_data_in[15:0];
+                synchronized_pixel0 <= snapshot_data_in[23:16];
+                synchronized_pixel1 <= snapshot_data_in[31:24];
+            end
+            6: begin
+                pixel_hold_cnt_a <= snapshot_data_in[7:0];
+                pixel_hold_cnt_b <= snapshot_data_in[15:8];
+                pixel_hold_cnt_latch_a <= snapshot_data_in[16];
+                pixel_hold_cnt_latch_b <= snapshot_data_in[17];
+                plane_a_visible_q <= snapshot_data_in[18];
+                plane_b_visible_q <= snapshot_data_in[19];
+            end
+            7: plane_a_q <= snapshot_data_in[23:0];
+            8: plane_b_q <= snapshot_data_in[23:0];
+            default: ;
+        endcase
     end
 
     wire new_pixel_plane_a = image_coding_method_register.cm13_10_planea == 4'b1011 ? new_pixel_hires : new_pixel_lores;
@@ -1131,6 +1253,25 @@ module mcd212 (
 
         // If blink type is on/off, force cursor_pixel to 0
         if (!cursor_control_register.blkc && cursor_blink_state) cursor_pixel <= 0;
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            9: begin
+                active_pixel <= snapshot_data_in[9:0];
+                active_line <= snapshot_data_in[19:10];
+                subpixelcnt <= snapshot_data_in[21:20];
+                cursor_blink_framecnt <= snapshot_data_in[25:22];
+                cursor_blink_periodcnt <= snapshot_data_in[28:26];
+                cursor_blink_state <= snapshot_data_in[29];
+            end
+            10: begin
+                active_cursor_line <= snapshot_data_in[15:0];
+                inside_cursor_window <= snapshot_data_in[16];
+                inside_cursor_window_q <= snapshot_data_in[17];
+                cursor_pixel <= snapshot_data_in[18];
+                cursor_pixel_q <= snapshot_data_in[19];
+            end
+            default: ;
+        endcase
     end
 
     // Cursor complementary colors
@@ -1174,6 +1315,14 @@ module mcd212 (
             plane_a_dyuv_active <= image_coding_method_register.cm13_10_planea == 4'b0101;
             plane_b_dyuv_active <= image_coding_method_register.cm23_20_planeb == 4'b0101;
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            24: begin
+                plane_a_dyuv_active <= snapshot_data_in[12];
+                plane_b_dyuv_active <= snapshot_data_in[13];
+            end
+            default: ;
+        endcase
     end
 
     // Ignore Color Key for DYUV. Use it only for CLUT!
@@ -1562,6 +1711,25 @@ module mcd212 (
                 end
             end
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            13: cursor_position_reg <= snapshot_data_in[23:0];
+            14: cursor_control_register <= snapshot_data_in[23:0];
+            15: begin
+                clut_bank0 <= snapshot_data_in[1:0];
+                plane_b_in_front_of_a <= snapshot_data_in[3];
+                backdrop_color_register <= snapshot_data_in[7:4];
+                transparency_control_register <= snapshot_data_in[16:8];
+                image_coding_method_register <= snapshot_data_in[27:17];
+            end
+            16: trans_color_plane_a <= snapshot_data_in[17:0];
+            17: mask_color_plane_a <= snapshot_data_in[17:0];
+            18: dyuv0_abs_start <= snapshot_data_in[23:0];
+            19: mosaic_pixel_hold_factor_register_plane_a <= snapshot_data_in[23:0];
+            24: weight_a <= snapshot_data_in[5:0];
+            25, 26, 27, 28, 29, 30, 31, 32: {cursor[snapshot_cursor_pair], cursor[snapshot_cursor_pair + 1'b1]} <= snapshot_data_in;
+            default: ;
+        endcase
     end
 
     assign clut_wr_addr0 = {clut_bank0, ch0_register_adr[5:0]};
@@ -1575,7 +1743,12 @@ module mcd212 (
     assign clut_we1 = (ch1_register_adr <= 7'h3f) && ch1_register_write;
 
     always_ff @(posedge clk) begin
-        if (!reset && video_step) begin
+        if (snapshot_store) begin
+            case (snapshot_addr)
+                33, 34, 35, 36, 37, 38, 39, 40: region_control[snapshot_region_index] <= snapshot_data_in[20:0];
+                default: ;
+            endcase
+        end else if (!reset && video_step) begin
             if (ch0_register_write && ch0_register_adr[6:3] == 4'b1010) begin
                 `dp_raster(
                     ("Line %3d Region CH0 %d   CMD:%b   RF:%b   Weight:%d   X:%d", video_y,
@@ -1686,6 +1859,16 @@ module mcd212 (
                 end
             end
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            15: clut_bank1 <= snapshot_data_in[2];
+            20: trans_color_plane_b <= snapshot_data_in[17:0];
+            21: mask_color_plane_b <= snapshot_data_in[17:0];
+            22: dyuv1_abs_start <= snapshot_data_in[23:0];
+            23: mosaic_pixel_hold_factor_register_plane_b <= snapshot_data_in[23:0];
+            24: weight_b <= snapshot_data_in[11:6];
+            default: ;
+        endcase
     end
 
 
@@ -1742,6 +1925,68 @@ module mcd212 (
                 end
             end
         end
+    end else if (snapshot_store) begin
+        case (snapshot_addr)
+            10: begin
+                region_flags <= snapshot_data_in[21:20];
+                rf0_index <= snapshot_data_in[24:22];
+                rf1_index <= snapshot_data_in[26:25];
+            end
+            default: ;
+        endcase
+    end
+
+
+    always_comb begin
+        snapshot_data_out = 0;
+        if (snapshot_access) begin
+            if (snapshot_palette) snapshot_data_out = {8'd0, clut_live0};
+            else if (snapshot_ica0) snapshot_data_out = snapshot_ica0_data;
+            else if (snapshot_ica1) snapshot_data_out = snapshot_ica1_data;
+            else if (snapshot_file0) snapshot_data_out = snapshot_file0_data;
+            else if (snapshot_file1) snapshot_data_out = snapshot_file1_data;
+            else if (snapshot_rle0) snapshot_data_out = snapshot_rle0_data;
+            else if (snapshot_rle1) snapshot_data_out = snapshot_rle1_data;
+            else if (snapshot_dyuv0) snapshot_data_out = snapshot_dyuv0_data;
+            else if (snapshot_dyuv1) snapshot_data_out = snapshot_dyuv1_data;
+            else case (snapshot_addr)
+                0: snapshot_data_out = {9'd0, parked_raster};
+                1: snapshot_data_out = {25'd0, vblank_q, vblank_latched, new_frame, early_rom_cnt};
+                2: snapshot_data_out = {command_register_dcr2, command_register_dcr1};
+                3: snapshot_data_out = {9'd0, control_register_crsr2w, control_register_crsr1w,
+                                         display_decoder_register_ddr2, display_decoder_register_ddr1};
+                4: snapshot_data_out = {16'd0, status_register2};
+                5: snapshot_data_out = {synchronized_pixel1, synchronized_pixel0, rgb555};
+                6: snapshot_data_out = {12'd0, plane_b_visible_q, plane_a_visible_q, pixel_hold_cnt_latch_b,
+                                         pixel_hold_cnt_latch_a, pixel_hold_cnt_b, pixel_hold_cnt_a};
+                7: snapshot_data_out = {8'd0, plane_a_q};
+                8: snapshot_data_out = {8'd0, plane_b_q};
+                9: snapshot_data_out = {2'd0, cursor_blink_state, cursor_blink_periodcnt, cursor_blink_framecnt,
+                                         subpixelcnt, active_line, active_pixel};
+                10: snapshot_data_out = {5'd0, rf1_index, rf0_index, region_flags, cursor_pixel_q, cursor_pixel,
+                                         inside_cursor_window_q, inside_cursor_window, active_cursor_line};
+                11: snapshot_data_out = {8'd0, parked_clut0};
+                12: snapshot_data_out = {8'd0, parked_clut1};
+                13: snapshot_data_out = {8'd0, cursor_position_reg};
+                14: snapshot_data_out = {8'd0, cursor_control_register};
+                15: snapshot_data_out = {4'd0, image_coding_method_register, transparency_control_register,
+                                         backdrop_color_register, plane_b_in_front_of_a, clut_bank1, clut_bank0};
+                16: snapshot_data_out = {14'd0, trans_color_plane_a};
+                17: snapshot_data_out = {14'd0, mask_color_plane_a};
+                18: snapshot_data_out = {8'd0, dyuv0_abs_start};
+                19: snapshot_data_out = {8'd0, mosaic_pixel_hold_factor_register_plane_a};
+                20: snapshot_data_out = {14'd0, trans_color_plane_b};
+                21: snapshot_data_out = {14'd0, mask_color_plane_b};
+                22: snapshot_data_out = {8'd0, dyuv1_abs_start};
+                23: snapshot_data_out = {8'd0, mosaic_pixel_hold_factor_register_plane_b};
+                24: snapshot_data_out = {18'd0, plane_b_dyuv_active, plane_a_dyuv_active, weight_b, weight_a};
+                25, 26, 27, 28, 29, 30, 31, 32:
+                    snapshot_data_out = {cursor[snapshot_cursor_pair], cursor[snapshot_cursor_pair + 1'b1]};
+                33, 34, 35, 36, 37, 38, 39, 40:
+                    snapshot_data_out = {11'd0, region_control[snapshot_region_index]};
+                default: ;
+            endcase
+        end
     end
 
 endmodule
@@ -1782,6 +2027,10 @@ endmodule
 module clut_dual_port_memory (
     input clk,
     input enable,
+    input snapshot_select,
+    input snapshot_write,
+    input [7:0] snapshot_addr,
+    input rgb888_s snapshot_data,
     input rgb888_s data_a,
     input rgb888_s data_b,
     input [7:0] addr_a,
@@ -1794,12 +2043,16 @@ module clut_dual_port_memory (
     // Declare the RAM variable
     rgb888_s ram[256]  /*verilator public_flat_rw*/;
 
-    // Port A 
-    always @(posedge clk) if (enable) begin
-        if (we_a) begin
-            ram[addr_a] = data_a;
+    // Reuse port A while parked, including its synchronous read latch.
+    wire [7:0] port_a_addr = snapshot_select ? snapshot_addr : addr_a;
+    wire port_a_write = snapshot_select ? snapshot_write : we_a;
+    rgb888_s port_a_data;
+    assign port_a_data = snapshot_select ? snapshot_data : data_a;
+    always @(posedge clk) if (enable || snapshot_select) begin
+        if (port_a_write) begin
+            ram[port_a_addr] = port_a_data;
         end
-        q_a <= ram[addr_a];
+        q_a <= ram[port_a_addr];
     end
 
     // Port B 
